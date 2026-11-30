@@ -50,6 +50,7 @@ import {
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { DownloadFormPdfButton } from "@/components/forms/download-form-pdf-button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -366,7 +367,10 @@ export function ProspectDetail({ prospectId }: { prospectId: string }) {
     <div className="mx-auto max-w-3xl space-y-6 p-6">
       {/* Page header */}
       <header className="space-y-1">
-        <h1 className="text-2xl font-semibold tracking-tight text-foreground">{displayName}</h1>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">{displayName}</h1>
+          <DownloadFormPdfButton kind="prospect" id={prospect.id} />
+        </div>
         <p className="text-sm text-muted-foreground">
           Internal prospect captured by{" "}
           <span className="font-medium text-foreground">

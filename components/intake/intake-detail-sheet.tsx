@@ -44,6 +44,7 @@ import { format } from "date-fns"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { DownloadFormPdfButton } from "@/components/forms/download-form-pdf-button"
 import {
   WorkItemBuilder,
   serializeWorkItemDrafts,
@@ -508,6 +509,9 @@ export function IntakeDetailSheet({ submissionId, open, onOpenChange, onChanged 
           <SheetDescription>
             Submitted via the embedded form on mottafinancial.com/intake-form.
           </SheetDescription>
+          <div className="pt-1">
+            <DownloadFormPdfButton kind="intake" id={submissionId} />
+          </div>
         </SheetHeader>
 
         {isLoading && (
