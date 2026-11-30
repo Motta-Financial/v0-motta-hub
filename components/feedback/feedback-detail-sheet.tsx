@@ -33,6 +33,7 @@ import {
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { DownloadFormPdfButton } from "@/components/forms/download-form-pdf-button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
@@ -188,6 +189,9 @@ export function FeedbackDetailSheet({ submissionId, open, onOpenChange, onChange
           <SheetDescription>
             Submitted via the Feedback &amp; Referral form.
           </SheetDescription>
+          <div className="pt-1">
+            <DownloadFormPdfButton kind="feedback" id={submissionId} />
+          </div>
         </SheetHeader>
 
         {isLoading && (

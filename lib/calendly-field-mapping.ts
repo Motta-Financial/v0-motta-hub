@@ -27,6 +27,24 @@ import { extractUuid } from "@/lib/calendly-api"
  * scheduled_event payload doesn't always echo the event-type name; the
  * polling sync sometimes hydrates `event_type_name` separately.
  */
+/**
+ * When a cancellation happened, as a spreadable `{ canceled_at }`.
+ *
+ * Calendly's cancellation object is `{ canceled_by, canceler_type, reason,
+ * created_at }` — the timestamp is `created_at`. This mapper used to read
+ * a `canceled_at` key that Calendly never sends, so the column was NULL on
+ * every cancelled meeting and anything that asked "is this cancelled?" by
+ * looking at it (the client profile's "next meeting", for one) answered no.
+ *
+ * Returns `{}` rather than `{ canceled_at: null }` when the payload carries
+ * no timestamp: both ingest paths UPSERT, and writing an explicit null
+ * would erase the time recorded when a teammate cancelled from the Hub.
+ */
+function cancellationTimestamp(resource: any): { canceled_at?: string } {
+  const at = resource?.cancellation?.canceled_at ?? resource?.cancellation?.created_at ?? null
+  return typeof at === "string" && at ? { canceled_at: at } : {}
+}
+
 export function mapCalendlyEventFields(event: any): Record<string, unknown> {
   const location = event?.location || {}
   const counter = event?.invitees_counter || {}
@@ -48,7 +66,7 @@ export function mapCalendlyEventFields(event: any): Record<string, unknown> {
 
     // Cancellation lineage. `canceler` is the modern nested object;
     // `canceled_by` is the legacy flat string — accept either.
-    canceled_at: event?.cancellation?.canceled_at ?? null,
+    ...cancellationTimestamp(event),
     canceler_type: event?.cancellation?.canceler_type ?? null,
     canceler_name:
       event?.cancellation?.canceler?.name ?? event?.cancellation?.canceled_by ?? null,
@@ -97,7 +115,7 @@ export function mapCalendlyInviteeFields(invitee: any): Record<string, unknown> 
     cancel_url: invitee?.cancel_url ?? null,
 
     // Cancellation lineage (same dual-shape handling as the event).
-    canceled_at: invitee?.cancellation?.canceled_at ?? null,
+    ...cancellationTimestamp(invitee),
     canceler_type: invitee?.cancellation?.canceler_type ?? null,
     canceler_name:
       invitee?.cancellation?.canceler?.name ?? invitee?.cancellation?.canceled_by ?? null,
