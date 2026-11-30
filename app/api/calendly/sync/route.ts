@@ -25,7 +25,10 @@ export async function POST(request: Request) {
   } catch {
     body = {}
   }
-  const result = await runCalendlySync(body)
+  // The booking announcement sweep (research + an all-staff email per
+  // booking) belongs to the scheduled cron alone — a body posted to this
+  // route must not be able to switch it on.
+  const result = await runCalendlySync({ ...body, announceBookings: false })
   return NextResponse.json(result, { status: result.success ? 200 : 500 })
 }
 

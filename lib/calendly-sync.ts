@@ -47,6 +47,11 @@ export interface SyncBody {
    * research passes and all-staff emails.
    */
   announceBookings?: boolean
+  /**
+   * Epoch ms at which the calling function will be killed. The booking
+   * backstop starts no new announcement close to it.
+   */
+  announceDeadline?: number
 }
 
 export interface SyncResult {
@@ -99,6 +104,7 @@ export async function runCalendlySync(body: SyncBody = {}): Promise<SyncResult> 
     syncEventTypes = true,
     teamMemberId,
     announceBookings = false,
+    announceDeadline,
   } = body
 
   const { data: syncLog } = await supabase
@@ -256,7 +262,7 @@ export async function runCalendlySync(body: SyncBody = {}): Promise<SyncResult> 
   const intakesAttributed = await backfillIntakeAttribution(supabase)
   const sweep: BookingSweepResult =
     announceBookings && !teamMemberId
-      ? await announceUnnotifiedBookings(supabase)
+      ? await announceUnnotifiedBookings(supabase, new Date(), { deadline: announceDeadline })
       : { candidates: 0, announced: 0, skipped: 0, errors: [] }
   const bookings: SyncResult["bookings"] = { intakesAttributed, sweep }
   if (sweep.errors.length > 0) {

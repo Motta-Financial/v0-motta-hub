@@ -1096,7 +1096,10 @@ function KpiStrip({ data }: { data: ClientBundle }) {
     for (const ev of data.calendlyEvents || []) {
       if (!ev.start_time) continue
       const t = new Date(ev.start_time).getTime()
-      if (t >= now && !ev.canceled_at)
+      // `canceled_at` was never populated for Calendly cancellations (the
+      // sync read a key Calendly doesn't send), so `status` is the reliable
+      // signal; `canceled_at` still covers a cancel made from the Hub.
+      if (t >= now && !ev.canceled_at && ev.status !== "canceled")
         upcoming.push({
           when: ev.start_time,
           what: ev.name || ev.event_type_name || "Calendly meeting",
@@ -2493,12 +2496,12 @@ function MeetingsCard({ data }: { data: ClientBundle }) {
         when: ev.start_time,
         end: ev.end_time,
         duration: null,
-        status: ev.canceled_at ? "Cancelled" : ev.status,
+        status: ev.canceled_at || ev.status === "canceled" ? "Cancelled" : ev.status,
         host: ev.calendly_user_name,
-        joinUrl: ev.canceled_at ? null : ev.join_url,
+        joinUrl: ev.canceled_at || ev.status === "canceled" ? null : ev.join_url,
         provenance: provenanceLabel(ev.link_source),
         needsReview: !!ev.needs_review,
-        cancelled: !!ev.canceled_at,
+        cancelled: !!ev.canceled_at || ev.status === "canceled",
         bridgedFromCalendly: false,
       })
     }

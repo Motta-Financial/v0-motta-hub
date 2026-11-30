@@ -15,6 +15,7 @@ import {
   resolveEventHost,
   resolveInviteeContact,
   runBookingFollowUps,
+  webhookDedupeKey,
   type ResolvedHost,
 } from "@/lib/calendly/booking-pipeline"
 import { syncHubMeetings } from "@/lib/meetings/sync-hub-meetings"
@@ -104,7 +105,7 @@ export async function POST(request: Request) {
   // multi-month emptiness is how a signing-key mismatch silently killed
   // the real-time path without anyone noticing.
   const supabase = createAdminClient()
-  const dedupeKey = buildDedupeKey(parsed)
+  const dedupeKey = webhookDedupeKey(parsed)
   let ledgerId: string | null = null
   {
     const p = parsed.payload ?? {}
@@ -214,19 +215,6 @@ export async function POST(request: Request) {
   }
 }
 
-/**
- * Stable identity for one logical webhook occurrence. Anchored on the
- * most specific resource URI in the payload plus the emission timestamp,
- * so a Calendly retry (same occurrence) collides while a genuine repeat
- * event (e.g. no-show marked, cleared, marked again) does not.
- */
-function buildDedupeKey(parsed: WebhookPayload): string | null {
-  const p = parsed.payload ?? {}
-  const anchor = p?.invitee?.uri ?? p?.uri ?? p?.event?.uri ?? null
-  if (!anchor) return null
-  return `${parsed.event}:${anchor}:${parsed.created_at ?? ""}`
-}
-
 export async function GET() {
   return NextResponse.json({
     status: "active",
@@ -297,6 +285,8 @@ async function upsertEvent(
 interface ProcessedInvitee {
   inviteeUuid: string | null
   deterministicMatch: { contactId: string | null; matchMethod: "email" | "name_phone" | "name" | null }
+  /** Set when the invitee matched a Hub business and no person. */
+  organizationId: string | null
   wasNewContact: boolean
   invitee: any
 }
@@ -313,6 +303,7 @@ async function upsertInvitee(
     return {
       inviteeUuid: null,
       deterministicMatch: { contactId: null, matchMethod: null },
+      organizationId: null,
       wasNewContact: false,
       invitee,
     }
@@ -335,7 +326,7 @@ async function upsertInvitee(
         eventId,
         { defer: (task) => after(task) },
       )
-    : { contactId: null, matchMethod: null, wasNewContact: false }
+    : { contactId: null, organizationId: null, matchMethod: null, wasNewContact: false }
 
   const { error } = await supabase.from("calendly_invitees").upsert(
     {
@@ -356,6 +347,7 @@ async function upsertInvitee(
   return {
     inviteeUuid: uuid,
     deterministicMatch: { contactId: resolved.contactId, matchMethod: resolved.matchMethod },
+    organizationId: resolved.organizationId,
     wasNewContact: resolved.wasNewContact,
     invitee,
   }
@@ -395,12 +387,20 @@ async function notifyTeamMembers(
       : kind === "rescheduled"
         ? "Meeting Rescheduled"
         : "Meeting Canceled"
+  // `invitee.canceled` fires for a HOST cancellation too. Say who
+  // cancelled — "the client cancelled" is the opposite of what happened
+  // when a teammate did.
+  const cancellation = invitee?.cancellation ?? event?.cancellation ?? null
+  const cancelledByHost = String(cancellation?.canceler_type ?? "").toLowerCase() === "host"
+  const canceller = String(cancellation?.canceled_by ?? "").trim() || "The host"
   const message =
     kind === "created"
       ? `${inviteeName} booked a ${eventName} for ${startTime}`
       : kind === "rescheduled"
         ? `${inviteeName} moved their ${eventName} to ${startTime}`
-        : `${inviteeName} canceled their ${eventName} scheduled for ${startTime}`
+        : cancelledByHost
+          ? `${canceller} canceled the ${eventName} with ${inviteeName} scheduled for ${startTime}`
+          : `${inviteeName} canceled their ${eventName} scheduled for ${startTime}`
   const notificationType = kind === "canceled" ? "meeting_canceled" : "meeting_scheduled"
 
   let recipients: { id: string }[] = []
@@ -458,7 +458,10 @@ async function mirrorMeetingRealtime(
       scheduled_start: event?.start_time ?? null,
       scheduled_end: event?.end_time ?? null,
       status: status === "active" ? "scheduled" : "cancelled",
-      cancelled_at: status === "canceled" ? (event?.cancellation?.canceled_at ?? new Date().toISOString()) : null,
+      cancelled_at:
+        status === "canceled"
+          ? (event?.cancellation?.canceled_at ?? event?.cancellation?.created_at ?? new Date().toISOString())
+          : null,
       cancellation_reason: status === "canceled" ? (event?.cancellation?.reason ?? null) : null,
       location_type: location.type || "virtual",
       video_link: location.join_url ?? null,
@@ -496,6 +499,27 @@ async function handleInviteeCreated(payload: any) {
   }
   const { scheduledEvent, invitee } = booking
   const supabase = createAdminClient()
+
+  // A cancellation is final in Calendly. This delivery can still arrive
+  // AFTER one — it is a retry of an attempt that failed, carrying the
+  // snapshot from when the booking was made — and writing that snapshot
+  // would bring a cancelled meeting back to life and announce it to the
+  // whole firm. So if we already hold this invitee, or its event, as
+  // cancelled, the delivery is stale: acknowledge it and change nothing.
+  const staleInviteeUuid = extractUuid(invitee?.uri)
+  const staleEventUuid = extractUuid(scheduledEvent?.uri)
+  const [{ data: storedInvitee }, { data: storedEvent }] = await Promise.all([
+    staleInviteeUuid
+      ? supabase.from("calendly_invitees").select("status").eq("calendly_uuid", staleInviteeUuid).maybeSingle()
+      : Promise.resolve({ data: null as { status: string | null } | null }),
+    staleEventUuid
+      ? supabase.from("calendly_events").select("status").eq("calendly_uuid", staleEventUuid).maybeSingle()
+      : Promise.resolve({ data: null as { status: string | null } | null }),
+  ])
+  if (storedInvitee?.status === "canceled" || storedEvent?.status === "canceled") {
+    console.log("[calendly] ignoring a stale invitee.created for a booking already cancelled")
+    return { success: true, action: "stale_ignored" }
+  }
 
   const host = resolveEventHost(scheduledEvent, await loadHostDirectory(supabase))
   const status = eventStatus(scheduledEvent)
@@ -594,7 +618,10 @@ async function handleInviteeCreated(payload: any) {
     after(() =>
       runBookingFollowUps(supabase, {
         eventId: saved.id,
+        inviteeUri: (first.invitee?.uri as string | undefined) ?? null,
         contactId: first.deterministicMatch.contactId,
+        organizationId: first.organizationId,
+        matchMethod: first.deterministicMatch.matchMethod,
         intakeSubmissionId,
         wasNewContact: first.wasNewContact,
       }).catch((err) => {

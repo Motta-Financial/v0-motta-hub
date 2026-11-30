@@ -14,6 +14,9 @@ export const maxDuration = 300
 // wide window is cheap.
 const SYNC_DAYS_FORWARD = 180
 
+/** When this invocation will be killed (a few seconds short of `maxDuration`). */
+const deadlineFrom = (startedAt: number) => startedAt + (maxDuration - 10) * 1000
+
 /**
  * Periodic Calendly sync.
  *
@@ -33,6 +36,7 @@ const SYNC_DAYS_FORWARD = 180
  *   { "crons": [{ "path": "/api/cron/calendly-sync", "schedule": "*\/30 * * * *" }] }
  */
 export async function GET(request: Request) {
+  const startedAt = Date.now()
   const secret = process.env.CRON_SECRET
   if (!secret) {
     return NextResponse.json({ error: "CRON_SECRET not configured" }, { status: 500 })
@@ -59,6 +63,7 @@ export async function GET(request: Request) {
       // The scheduled run is the webhook's safety net: announce any
       // recent booking the team hasn't been emailed about.
       announceBookings: true,
+      announceDeadline: deadlineFrom(startedAt),
     })
     return NextResponse.json(result)
   } catch (err) {
@@ -74,6 +79,7 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  const startedAt = Date.now()
   const secret = process.env.CRON_SECRET
   if (!secret) {
     return NextResponse.json({ error: "CRON_SECRET not configured" }, { status: 500 })
@@ -103,6 +109,7 @@ export async function POST(request: Request) {
       // Operator backfills (wide date ranges) default to NOT emailing
       // the firm; pass `announceBookings: true` to opt in.
       announceBookings: body.announceBookings === true,
+      announceDeadline: deadlineFrom(startedAt),
     })
     return NextResponse.json(result)
   } catch (err) {

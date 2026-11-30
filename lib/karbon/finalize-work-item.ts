@@ -486,7 +486,12 @@ function cleanDate(value: string | null | undefined): string | null {
 
 export async function finalizeKarbonWorkItem(
   args: FinalizeWorkItemArgs,
-  deps: { supabase?: SupabaseClient; credentials?: KarbonApiConfig } = {},
+  deps: {
+    supabase?: SupabaseClient
+    credentials?: KarbonApiConfig
+    /** "Now" — injectable so the seasonal rules can be checked offline. */
+    now?: Date
+  } = {},
 ): Promise<FinalizeWorkItemResult> {
   const result: FinalizeWorkItemResult = {
     attempted: false,
@@ -518,7 +523,11 @@ export async function finalizeKarbonWorkItem(
     // the teammate typed in always win over the convention.
     const datePatch: Record<string, string> = {}
     if (kind) {
-      const { taxYear, source } = resolveTaxYear({ fiscalYear: args.fiscalYear, title: args.title })
+      const { taxYear, source } = resolveTaxYear({
+        fiscalYear: args.fiscalYear,
+        title: args.title,
+        now: deps.now,
+      })
       const schedule = taxReturnSchedule(kind, taxYear)
       result.taxYear = taxYear
 
@@ -558,7 +567,7 @@ export async function finalizeKarbonWorkItem(
       // A prospect's tax work item belongs in the lead funnel, at one of
       // two stages — the same two teammates have been setting by hand:
       // a meeting is booked, or we are still waiting on them.
-      const meeting = await detectLeadMeeting(supabase, args.lead)
+      const meeting = await detectLeadMeeting(supabase, args.lead, deps.now)
       result.meetingScheduled = meeting.booked
       const stage: LeadStage = meeting.booked ? "meeting_scheduled" : "awaiting_meeting"
       const resolved = await resolveLeadStageStatus(supabase, workType.key, stage)

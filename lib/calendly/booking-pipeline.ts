@@ -85,6 +85,33 @@ export function normalizeInviteeWebhookPayload(payload: unknown): NormalizedBook
   return null
 }
 
+/**
+ * Stable identity for one logical webhook occurrence — the delivery
+ * ledger's unique key.
+ *
+ * Anchored on the most specific resource URI in the payload. An invitee is
+ * created once and cancelled once, so for those two hooks the invitee URI
+ * alone identifies the occurrence; adding the envelope timestamp would only
+ * make two subscriptions' copies of the same event (org + user scope, each
+ * stamped by its own delivery) look different, and everything downstream of
+ * the ledger except the email would then run twice. Hooks that can
+ * legitimately repeat (a no-show marked, cleared, marked again) keep the
+ * timestamp, so a repeat doesn't collide while a Calendly retry does.
+ */
+export function webhookDedupeKey(envelope: {
+  event?: string | null
+  created_at?: string | null
+  payload?: Record<string, any> | null
+}): string | null {
+  const p = envelope.payload ?? {}
+  const anchor = p?.invitee?.uri ?? p?.uri ?? p?.event?.uri ?? null
+  if (!anchor || typeof anchor !== "string") return null
+  if (envelope.event === "invitee.created" || envelope.event === "invitee.canceled") {
+    return `${envelope.event}:${anchor}`
+  }
+  return `${envelope.event}:${anchor}:${envelope.created_at ?? ""}`
+}
+
 /* ─────────────────────────────────────────────────────────────────────────
  * Host resolution
  * ─────────────────────────────────────────────────────────────────────── */
@@ -203,6 +230,12 @@ export function resolveEventHost(
 
 export interface InviteeContactResolution {
   contactId: string | null
+  /**
+   * Set instead of `contactId` when the invitee booked with an address
+   * that belongs to a BUSINESS in the Hub (an office mailbox) and no
+   * person carries it. The meeting is linked to that business.
+   */
+  organizationId: string | null
   matchMethod: "email" | "name_phone" | "name" | null
   /** True when this booking created the Hub contact. */
   wasNewContact: boolean
@@ -233,6 +266,7 @@ export async function resolveInviteeContact(
     })
 
   let contactId: string | null = null
+  let organizationId: string | null = null
   let matchMethod: InviteeContactResolution["matchMethod"] = null
   let wasNewContact = false
 
@@ -277,9 +311,43 @@ export async function resolveInviteeContact(
             }),
           )
         }
+      } else if (created.organization_id) {
+        // The address belongs to a business already in the Hub and to no
+        // person. That is a known client, not a stranger — dropping the
+        // match would leave the meeting unlinked and announce an existing
+        // client to the whole firm as a "new prospect".
+        organizationId = created.organization_id
+        matchMethod = "email"
+        console.log(`[calendly] invitee matched a Hub organization: ${created.reason}`)
       }
     } catch (err) {
       console.error("[calendly] hub auto-create failed (non-blocking):", err)
+    }
+  }
+
+  if (!contactId && organizationId && calendlyEventId) {
+    // `calendly_event_clients` takes a contact OR an organization. The
+    // partial unique index on (event, organization) makes a repeat a
+    // no-op (23505).
+    const { error: linkErr } = await supabase.from("calendly_event_clients").insert({
+      calendly_event_id: calendlyEventId,
+      contact_id: null,
+      organization_id: organizationId,
+      link_source: "auto",
+      match_method: "email",
+    })
+    if (linkErr && (linkErr as { code?: string }).code !== "23505") {
+      console.warn("[calendly] auto organization link insert warning:", linkErr.message)
+    }
+    try {
+      const deal = await findOrCreateDeal(
+        { organizationId, title: invitee.name ?? invitee.email ?? "Calendly booking", source: "calendly" },
+        { supabase },
+      )
+      const moved = await advanceDealStage(supabase, deal.deal_id, "meeting_scheduled")
+      if (moved.advanced) console.log(`[calendly] deal ${deal.deal_id} stage ${moved.reason}`)
+    } catch (err) {
+      console.error("[calendly] deal create failed (non-blocking):", err)
     }
   }
 
@@ -309,7 +377,7 @@ export async function resolveInviteeContact(
     }
   }
 
-  return { contactId, matchMethod, wasNewContact }
+  return { contactId, organizationId, matchMethod, wasNewContact }
 }
 
 /* ─────────────────────────────────────────────────────────────────────────
@@ -380,18 +448,22 @@ export async function attributeBookingToIntake(
 export async function backfillIntakeAttribution(supabase: SupabaseClient): Promise<number> {
   let attributed = 0
   try {
-    const { data: invitees, error } = await supabase
+    const { data: newest, error } = await supabase
       .from("calendly_invitees")
       .select("calendly_event_id, tracking, status, calendly_created_at")
       .not("tracking->>salesforce_uuid", "is", null)
       .not("calendly_event_id", "is", null)
-      // Oldest first, so "first booking wins" holds across the batch.
-      .order("calendly_created_at", { ascending: true })
+      // The NEWEST thousand: anything older was attributed by an earlier
+      // run, and reading oldest-first would stop seeing new bookings once
+      // the table outgrew the limit.
+      .order("calendly_created_at", { ascending: false })
       .limit(1000)
     if (error) throw error
+    // …then oldest first within that window, so "first booking wins".
+    const invitees = [...(newest ?? [])].reverse()
 
     const pending = new Map<string, { eventId: string; bookedAt: string | null }>()
-    for (const row of invitees ?? []) {
+    for (const row of invitees) {
       if (row.status === "canceled") continue
       const intakeId = intakeIdFromTracking(row.tracking)
       if (intakeId && !pending.has(intakeId)) {
@@ -403,13 +475,19 @@ export async function backfillIntakeAttribution(supabase: SupabaseClient): Promi
     }
     if (pending.size === 0) return 0
 
-    const { data: open } = await supabase
-      .from("jotform_intake_submissions")
-      .select("id")
-      .in("id", Array.from(pending.keys()))
-      .is("calendly_event_id", null)
+    // Chunked: one `in.(…)` with every id would outgrow the URL limit.
+    const open: Array<{ id: string }> = []
+    const ids = Array.from(pending.keys())
+    for (let i = 0; i < ids.length; i += 100) {
+      const { data: chunk } = await supabase
+        .from("jotform_intake_submissions")
+        .select("id")
+        .in("id", ids.slice(i, i + 100))
+        .is("calendly_event_id", null)
+      open.push(...((chunk ?? []) as Array<{ id: string }>))
+    }
 
-    for (const intake of open ?? []) {
+    for (const intake of open) {
       const hit = pending.get(intake.id as string)
       if (!hit) continue
       const { data: updated, error: updErr } = await supabase
@@ -454,13 +532,41 @@ export async function runBookingFollowUps(
   supabase: SupabaseClient,
   booking: {
     eventId: string
+    /** Calendly URI of the invitee whose booking this is, when known. */
+    inviteeUri?: string | null
     contactId?: string | null
+    /** Set when the invitee matched a business rather than a person. */
+    organizationId?: string | null
+    /** How the invitee was tied to `contactId`, when the caller knows. */
+    matchMethod?: string | null
     intakeSubmissionId?: string | null
     wasNewContact?: boolean
   },
 ): Promise<BookingFollowUpResult> {
+  // How was this invitee tied to the contact? The webhook knows; for a
+  // booking the sync linked, the link row does.
+  let matchMethod = booking.matchMethod ?? null
+  if (!matchMethod && booking.contactId) {
+    try {
+      const { data } = await supabase
+        .from("calendly_event_clients")
+        .select("match_method")
+        .eq("calendly_event_id", booking.eventId)
+        .eq("contact_id", booking.contactId)
+        .limit(1)
+        .maybeSingle()
+      matchMethod = (data?.match_method as string | null) ?? null
+    } catch {
+      matchMethod = null
+    }
+  }
+
   const email = await notifyTeamOfNewBooking({
     eventId: booking.eventId,
+    inviteeUri: booking.inviteeUri ?? null,
+    contactId: booking.contactId ?? undefined,
+    organizationId: booking.organizationId ?? null,
+    matchMethod,
     wasNewContact: booking.wasNewContact,
   }).catch((err): NotifyBookingResult => {
     console.error("[calendly] team email failed (non-blocking):", err)
@@ -470,7 +576,11 @@ export async function runBookingFollowUps(
   let karbonAdvanced: string[] = []
   try {
     const advanced = await advanceLeadWorkItemsOnBooking(supabase, {
-      contactId: booking.contactId ?? null,
+      // A name-only match ("the one John Smith we have") is good enough
+      // to suggest in an email, where a person reads it — not to change a
+      // work item's status in Karbon on. The intake attribution, which is
+      // exact, still applies.
+      contactId: matchMethod === "name" ? null : (booking.contactId ?? null),
       intakeSubmissionId: booking.intakeSubmissionId ?? null,
     })
     karbonAdvanced = advanced.advanced
@@ -497,6 +607,21 @@ const SWEEP_LOOKBACK_HOURS = 24
 const SWEEP_GRACE_MINUTES = 5
 /** Hard cap per run — each announcement is a research pass plus an all-staff email. */
 const SWEEP_MAX_PER_RUN = 8
+/**
+ * How many candidates one run may LOOK at. Larger than the cap so that
+ * bookings which can't be announced yet (their invitee hasn't synced) are
+ * stepped over instead of using up the eight slots and holding newer
+ * bookings back for the whole 24-hour window.
+ */
+const SWEEP_SCAN_LIMIT = 40
+/**
+ * One announcement can take over a minute end to end (web search, the
+ * model call, the email, the Karbon follow-up), so none is started with
+ * less than this left before the function is killed. With the claim taken
+ * only once the brief is written, being cut off is recoverable — this just
+ * avoids paying for research that cannot finish.
+ */
+const SWEEP_MIN_REMAINING_MS = 90_000
 
 export interface BookingSweepResult {
   candidates: number
@@ -515,12 +640,28 @@ export interface BookingSweepResult {
  * one if needed), attribute the intake, then send the email and update
  * Karbon. The email's atomic claim on `team_notified_at` means a webhook
  * that is merely slow cannot cause a duplicate.
+ *
+ * At most eight announcements are attempted per run; anything beyond that
+ * waits thirty minutes for the next one.
  */
 export async function announceUnnotifiedBookings(
   supabase: SupabaseClient,
   now: Date = new Date(),
+  deps: {
+    /** Seam for the offline check (scripts/436-…). */
+    followUps?: typeof runBookingFollowUps
+    /**
+     * Epoch ms by which the calling function will be killed. No new
+     * announcement is started inside the last `SWEEP_MIN_REMAINING_MS`.
+     */
+    deadline?: number
+    /** Clock for the deadline check (offline check only). */
+    clock?: () => number
+  } = {},
 ): Promise<BookingSweepResult> {
   const result: BookingSweepResult = { candidates: 0, announced: 0, skipped: 0, errors: [] }
+  const followUpsFor = deps.followUps ?? runBookingFollowUps
+  const clock = deps.clock ?? Date.now
 
   try {
     const bookedAfter = new Date(now.getTime() - SWEEP_LOOKBACK_HOURS * 3_600_000).toISOString()
@@ -535,29 +676,46 @@ export async function announceUnnotifiedBookings(
       .gte("calendly_created_at", bookedAfter)
       .lte("calendly_created_at", bookedBefore)
       .order("calendly_created_at", { ascending: true })
-      .limit(SWEEP_MAX_PER_RUN)
+      .limit(SWEEP_SCAN_LIMIT)
     if (error) throw error
 
     result.candidates = events?.length ?? 0
+    let attempts = 0
 
     for (const event of events ?? []) {
+      if (attempts >= SWEEP_MAX_PER_RUN) {
+        // Deliberately loud: more than eight un-announced bookings in one
+        // day means something upstream is wrong, not that it is busy.
+        console.warn(
+          `[calendly] booking sweep reached its cap of ${SWEEP_MAX_PER_RUN}; the rest wait for the next run`,
+        )
+        break
+      }
+      if (deps.deadline && clock() > deps.deadline - SWEEP_MIN_REMAINING_MS) {
+        console.warn("[calendly] booking sweep is out of time; the rest wait for the next run")
+        break
+      }
       const eventId = event.id as string
       try {
         const { data: invitees } = await supabase
           .from("calendly_invitees")
-          .select("id, name, email, status, contact_id, tracking, text_reminder_number, questions_answers")
+          .select("id, calendly_uri, name, email, status, contact_id, tracking, text_reminder_number, questions_answers")
           .eq("calendly_event_id", eventId)
           .order("calendly_created_at", { ascending: true })
 
         const invitee =
           (invitees ?? []).find((i) => (i.status ?? "active") === "active") ?? null
         if (!invitee) {
-          // Invitees not synced yet — the next run will have them.
+          // Invitees not synced yet — the next run will have them. Does
+          // not count towards the cap.
           result.skipped += 1
           continue
         }
+        attempts += 1
 
         let contactId = (invitee.contact_id as string | null) ?? null
+        let organizationId: string | null = null
+        let matchMethod: string | null = null
         let wasNewContact: boolean | undefined
         if (!contactId) {
           // The sync only MATCHES existing contacts; the webhook is what
@@ -583,6 +741,8 @@ export async function announceUnnotifiedBookings(
             { defer: (task) => void deferred.push(task().catch(() => {})) },
           )
           contactId = resolved.contactId
+          organizationId = resolved.organizationId
+          matchMethod = resolved.matchMethod
           wasNewContact = resolved.wasNewContact
           if (contactId) {
             await supabase
@@ -600,9 +760,12 @@ export async function announceUnnotifiedBookings(
           (event.calendly_created_at as string | null) ?? null,
         )
 
-        const followUps = await runBookingFollowUps(supabase, {
+        const followUps = await followUpsFor(supabase, {
           eventId,
+          inviteeUri: (invitee.calendly_uri as string | null) ?? null,
           contactId,
+          organizationId,
+          matchMethod,
           intakeSubmissionId,
           wasNewContact,
         })

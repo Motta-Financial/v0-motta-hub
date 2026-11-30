@@ -39,8 +39,11 @@ import {
   intakeIdFromTracking,
   normalizeInviteeWebhookPayload,
   resolveEventHost,
+  runBookingFollowUps,
+  webhookDedupeKey,
   type HostDirectory,
 } from "../lib/calendly/booking-pipeline"
+import { mapCalendlyEventFields, mapCalendlyInviteeFields } from "../lib/calendly-field-mapping"
 import {
   buildMeetingBookedEmailHtml,
   buildMeetingBookedSubject,
@@ -367,7 +370,10 @@ const WT_1065 = "wt-1065"
 const WT_990 = "wt-990"
 const WT_BOOKS = "bk-0001"
 
-const NOW = new Date("2026-11-25T18:00:00Z")
+// "Now" is the real clock, and every fixture time is an offset from it:
+// parts of the code under test read the clock themselves, so a frozen date
+// here would start failing the day it fell behind.
+const NOW = new Date()
 const iso = (offsetHours: number) => new Date(NOW.getTime() + offsetHours * 3_600_000).toISOString()
 
 const INTAKE_ID = "11111111-1111-4111-8111-111111111111"
@@ -637,6 +643,27 @@ async function main() {
     ok("LEAD: due is 4/15 of the following year", karbon.patches()[0]?.body.DueDate === `${(r.taxYear ?? 0) + 1}-04-15T00:00:00Z`)
   }
 
+  // 11b. The seasonal default, at a fixed date: an intake taken in February
+  //      is for the return due THIS April; one taken in June is for next year's.
+  {
+    const run = async (nowIso: string) => {
+      const db = fakeSupabase(karbonTables())
+      const karbon = fakeKarbon({})
+      await finalizeKarbonWorkItem(
+        { workItemKey: "WI11b", workTypeName: "TAX | Individual (1040)", fiscalYear: "LEAD" },
+        { supabase: db.client, credentials: CREDS, now: new Date(nowIso) },
+      )
+      karbon.restore()
+      return karbon.patches()[0]?.body
+    }
+    check("created Feb 10 2027 → tax year 2026", await run("2027-02-10T15:00:00Z"), {
+      StartDate: "2026-12-31T00:00:00Z", DueDate: "2027-04-15T00:00:00Z", DeadlineDate: "2027-04-15T00:00:00Z",
+    })
+    check("created Jun 1 2027 → tax year 2027", await run("2027-06-01T15:00:00Z"), {
+      StartDate: "2027-12-31T00:00:00Z", DueDate: "2028-04-15T00:00:00Z", DeadlineDate: "2028-04-15T00:00:00Z",
+    })
+  }
+
   // 12. A booking that lands AFTER the work item exists.
   {
     const liveItems: Record<string, Row> = {
@@ -709,6 +736,28 @@ async function main() {
     check("legacy nested shape still accepted", [legacy?.scheduledEvent.uri, legacy?.invitee?.uri], ["u-ev", "u-inv"])
     check("event as bare URI and nothing else → rejected", normalizeInviteeWebhookPayload({ event: "https://api.calendly.com/scheduled_events/EV123" }), null)
     check("junk → rejected", [normalizeInviteeWebhookPayload(null), normalizeInviteeWebhookPayload("x"), normalizeInviteeWebhookPayload({})], [null, null, null])
+  }
+
+  // 13b. The ledger key: one per occurrence, whichever subscription delivers it.
+  {
+    const created = (at: string) => webhookDedupeKey({ event: "invitee.created", created_at: at, payload: v2Payload })
+    check("same booking from two subscriptions (different envelope times) → one key", created("2026-11-25T18:00:00Z"), created("2026-11-25T18:00:01Z"))
+    ok("created and canceled for the same invitee are different occurrences", created("x") !== webhookDedupeKey({ event: "invitee.canceled", created_at: "x", payload: v2Payload }))
+    const noShow = (at: string) => webhookDedupeKey({ event: "invitee_no_show.created", created_at: at, payload: { uri: "ns-1", invitee: { uri: "inv-1" } } })
+    ok("a no-show marked twice is two occurrences", noShow("t1") !== noShow("t2"))
+    check("no usable anchor → no key", webhookDedupeKey({ event: "invitee.created", payload: {} }), null)
+  }
+
+  // 13c. Calendly's cancellation object carries `created_at` — that is the
+  //      cancellation time. And an upsert must never write an explicit null
+  //      over a time the Hub recorded itself.
+  {
+    const cancelled = { cancellation: { canceled_by: "Avery Stone", canceler_type: "host", reason: "x", created_at: "2026-11-20T15:00:00Z" } }
+    check("event: cancellation time is read from created_at", mapCalendlyEventFields(cancelled).canceled_at, "2026-11-20T15:00:00Z")
+    check("invitee: cancellation time is read from created_at", mapCalendlyInviteeFields(cancelled).canceled_at, "2026-11-20T15:00:00Z")
+    ok("event: no cancellation → the column is left out, not nulled", !("canceled_at" in mapCalendlyEventFields({ name: "x" })))
+    ok("invitee: no cancellation → the column is left out, not nulled", !("canceled_at" in mapCalendlyInviteeFields({ name: "x" })))
+    check("canceller is still captured", mapCalendlyEventFields(cancelled).canceler_name, "Avery Stone")
   }
 
   // 14. Host attribution — the host need not have a Hub connection.
@@ -820,6 +869,63 @@ async function main() {
     ok("sweep: nothing was claimed or emailed for a booking with no invitee yet", db.tables.calendly_events.every((e) => e.id === "ev-announced" || e.team_notified_at === null))
   }
 
+  // 18b. The cap is on announcements ATTEMPTED — bookings that cannot be
+  //      announced yet must not use it up and hold newer ones back.
+  {
+    const mkEvent = (id: string, hoursAgo: number) => ({
+      id, status: "active", start_time: iso(48), calendly_created_at: iso(-hoursAgo), team_notified_at: null,
+    })
+    const mkInvitee = (eventId: string) => ({
+      id: `inv-${eventId}`, calendly_event_id: eventId, calendly_uri: `uri-${eventId}`, name: "Jane Doe",
+      email: "jane@example.com", status: "active", contact_id: "c-1", tracking: null, calendly_created_at: iso(-1),
+    })
+    const attempted: string[] = []
+    const followUps = async (_s: unknown, b: { eventId: string; inviteeUri?: string | null }) => {
+      attempted.push(`${b.eventId}|${b.inviteeUri}`)
+      return { email: { sent: true, recipientCount: 5 }, karbonAdvanced: [] }
+    }
+
+    // Ten bookings whose invitees never synced (oldest), then three good ones.
+    const stuck = Array.from({ length: 10 }, (_, i) => mkEvent(`stuck-${i}`, 20 - i * 0.1))
+    const good = ["g1", "g2", "g3"].map((id, i) => mkEvent(id, 5 - i))
+    const db = fakeSupabase({
+      calendly_events: [...stuck, ...good],
+      calendly_invitees: good.map((e) => mkInvitee(e.id)),
+      jotform_intake_submissions: [],
+    })
+    const r = await announceUnnotifiedBookings(db.client, NOW, { followUps: followUps as any })
+    check("sweep: stuck bookings are stepped over, the good ones still go out", [r.candidates, r.announced, r.skipped], [13, 3, 10])
+    check("sweep: oldest booking first, and the invitee is named", attempted, ["g1|uri-g1", "g2|uri-g2", "g3|uri-g3"])
+
+    // Twelve announceable bookings in one day → eight this run, the rest next time.
+    attempted.length = 0
+    const many = Array.from({ length: 12 }, (_, i) => mkEvent(`m${i}`, 12 - i * 0.5))
+    const db2 = fakeSupabase({
+      calendly_events: many,
+      calendly_invitees: many.map((e) => mkInvitee(e.id)),
+      jotform_intake_submissions: [],
+    })
+    const r2 = await announceUnnotifiedBookings(db2.client, NOW, { followUps: followUps as any })
+    check("sweep: never more than eight announcements in one run", [attempted.length, r2.announced], [8, 8])
+    check("sweep: …and they are the eight oldest", attempted[0], "m0|uri-m0")
+
+    // The function is about to be killed → start nothing new.
+    attempted.length = 0
+    const db3 = fakeSupabase({
+      calendly_events: many.map((e) => ({ ...e, team_notified_at: null })),
+      calendly_invitees: many.map((e) => mkInvitee(e.id)),
+      jotform_intake_submissions: [],
+    })
+    let clockNow = 1_000_000
+    const r3 = await announceUnnotifiedBookings(db3.client, NOW, {
+      followUps: (async (s: unknown, b: any) => { clockNow += 60_000; return followUps(s, b) }) as any,
+      deadline: 1_000_000 + 200_000,
+      clock: () => clockNow,
+    })
+    // 200 s of budget, 90 s reserve, 60 s per announcement: t=0 and t=60 start (110 s left is the last allowed), t=120 does not.
+    check("sweep: stops starting announcements when the time budget runs low", [attempted.length, r3.announced], [2, 2])
+  }
+
   // 19. One email per booking — the atomic claim.
   const sampleResearch = (): MeetingResearch => ({
     relationship: "prospect",
@@ -903,14 +1009,16 @@ async function main() {
       check("…and the retry goes through", [retry.sent, retry.recipientCount], [true, 2])
     }
 
-    // Everyone opted out → nothing to retry; keep the claim.
+    // Empty audience (opted out, or the lookup failed) → left for a later pass.
     {
       const db = mkDb()
       const r = await notifyTeamOfNewBooking({ eventId: "ev-1" }, { ...deps(db, "all"), resolveRecipients: async () => [] })
-      check("all opted out: no send, claim kept", [r.reason, db.tables.calendly_events[0].team_notified_at !== null], ["no_recipients", true])
+      // The recipient helper returns [] for "everyone opted out" AND for a
+      // failed lookup, so an empty audience must not mark the booking handled.
+      check("no recipients: nothing sent, booking NOT claimed", [r.reason, db.tables.calendly_events[0].team_notified_at], ["no_recipients", null])
     }
 
-    // Cancelled meeting → no email, and it stays claimed.
+    // Cancelled meeting → no email.
     {
       const db = mkDb()
       sent.length = 0
@@ -918,14 +1026,134 @@ async function main() {
       check("cancelled: not announced", [r.reason, sent.length], ["not_active", 0])
     }
 
-    // Event landed before its invitee → released, retried later.
+    // Event landed before its invitee → left alone, retried later.
     {
       const db = mkDb()
       const r = await notifyTeamOfNewBooking({ eventId: "ev-empty" }, deps(db, "all"))
-      check("no invitee yet: released for a later pass", [r.reason, db.tables.calendly_events[2].team_notified_at], ["no_invitee", null])
+      check("no invitee yet: left for a later pass", [r.reason, db.tables.calendly_events[2].team_notified_at], ["no_invitee", null])
     }
 
     check("unknown event", (await notifyTeamOfNewBooking({ eventId: "nope" }, deps(mkDb(), "all"))).reason, "event_not_found")
+
+    // The slow part (research + brief) runs BEFORE the claim, so a run that
+    // dies there leaves the booking for the backstop instead of losing it.
+    {
+      const db = mkDb()
+      sent.length = 0
+      const r = await notifyTeamOfNewBooking(
+        { eventId: "ev-1" },
+        { ...deps(db, "all"), gather: async () => { throw new Error("function timed out") } },
+      )
+      check("research blew up: nothing sent, booking NOT claimed", [r.sent, r.reason, sent.length, db.tables.calendly_events[0].team_notified_at], [false, "error", 0, null])
+      check("…so the next pass announces it", (await notifyTeamOfNewBooking({ eventId: "ev-1" }, deps(db, "all"))).sent, true)
+    }
+
+    // The claim is not held while researching.
+    {
+      const db = mkDb()
+      let claimedDuringResearch: unknown = "unset"
+      await notifyTeamOfNewBooking(
+        { eventId: "ev-1" },
+        { ...deps(db, "all"), gather: async () => { claimedDuringResearch = db.tables.calendly_events[0].team_notified_at; return sampleResearch() } },
+      )
+      check("claim is taken only after the brief is written", claimedDuringResearch, null)
+    }
+
+    // Cancelled in the minute it took to write the brief → no email.
+    {
+      const db = mkDb()
+      sent.length = 0
+      const r = await notifyTeamOfNewBooking(
+        { eventId: "ev-1" },
+        { ...deps(db, "all"), gather: async () => { db.tables.calendly_events[0].status = "canceled"; return sampleResearch() } },
+      )
+      check("cancelled while researching: not announced", [r.reason, sent.length], ["not_active", 0])
+    }
+
+    // Someone else announced it while we were researching → stand down.
+    {
+      const db = mkDb()
+      sent.length = 0
+      const r = await notifyTeamOfNewBooking(
+        { eventId: "ev-1" },
+        { ...deps(db, "all"), gather: async () => { db.tables.calendly_events[0].team_notified_at = iso(0); return sampleResearch() } },
+      )
+      check("lost the race during research: no second email", [r.reason, sent.length], ["already_notified", 0])
+    }
+
+    // Group event: the email is about the person who just booked.
+    {
+      const db = mkDb()
+      sent.length = 0
+      db.tables.calendly_invitees.push({
+        calendly_event_id: "ev-1", calendly_uri: "https://api.calendly.com/scheduled_events/EV123/invitees/SECOND",
+        name: "Sam Second", email: "sam@example.com", status: "active", questions_answers: [], text_reminder_number: null,
+        contact_id: null, old_invitee_uri: null, calendly_created_at: iso(-0.5),
+      })
+      await notifyTeamOfNewBooking(
+        { eventId: "ev-1", inviteeUri: "https://api.calendly.com/scheduled_events/EV123/invitees/SECOND" },
+        deps(db, "all"),
+      )
+      ok("group event: names the invitee whose booking triggered it", sent[0]?.subject.includes("Sam Second"))
+    }
+    {
+      const db = mkDb()
+      sent.length = 0
+      await notifyTeamOfNewBooking({ eventId: "ev-1", inviteeUri: "https://api.calendly.com/unknown" }, deps(db, "all"))
+      ok("unknown invitee uri: falls back to the earliest active invitee", sent[0]?.subject.includes("Jane Doe"))
+    }
+
+    // Two teammate rows sharing a mailbox get one email, not two.
+    {
+      const db = mkDb()
+      sent.length = 0
+      db.tables.team_members.push({ id: "tm-jordan-2", full_name: "Jordan Kim", email: "Jordan@Firm.Example", is_active: true, is_service_account: false })
+      await notifyTeamOfNewBooking({ eventId: "ev-1" }, deps(db, "all"))
+      check("one email per mailbox", sent[0]?.ids.sort(), ["tm-avery", "tm-jordan"])
+    }
+
+    // The caller's resolution wins over the invitee row, and a business-only
+    // match is researched and presented as that business.
+    {
+      const db = mkDb()
+      sent.length = 0
+      db.tables.calendly_invitees[0].contact_id = null
+      let seen: BookingForResearch | null = null
+      await notifyTeamOfNewBooking(
+        { eventId: "ev-1", organizationId: "org-9", matchMethod: "email" },
+        {
+          ...deps(db, "all"),
+          gather: async (_s: unknown, b: BookingForResearch) => { seen = b; return { ...sampleResearch(), relationship: "existing_client" as const } },
+        },
+      )
+      const b = seen as BookingForResearch | null
+      check("business-only match reaches the research", [b?.contactId ?? null, b?.organizationId ?? null, b?.wasNewContact], [null, "org-9", false])
+      ok("…the email links to the business", sent[0]?.html.includes("/clients/org-9"))
+      ok("…and says the history is the business's", sent[0]?.html.includes("on file for this business"))
+      ok("…and does not call an existing client a new prospect", sent[0]?.subject.includes("(Client)"))
+    }
+    {
+      const db = mkDb()
+      sent.length = 0
+      await notifyTeamOfNewBooking({ eventId: "ev-1", contactId: "c-77", matchMethod: "name" }, deps(db, "all"))
+      ok("caller's contact id is used for the client link", sent[0]?.html.includes("/clients/c-77"))
+      ok("a name-only match is flagged as unconfirmed", sent[0]?.html.includes("by name only"))
+    }
+    {
+      const db = mkDb()
+      sent.length = 0
+      await notifyTeamOfNewBooking({ eventId: "ev-1", matchMethod: "email" }, deps(db, "all"))
+      ok("an email match carries no caution", !sent[0]?.html.includes("by name only") && !sent[0]?.html.includes("on file for this business"))
+    }
+
+    // Everyone on the event has cancelled → nothing to announce.
+    {
+      const db = mkDb()
+      sent.length = 0
+      db.tables.calendly_invitees[0].status = "canceled"
+      const r = await notifyTeamOfNewBooking({ eventId: "ev-1" }, deps(db, "all"))
+      check("no active invitee left: not announced, not claimed", [r.reason, sent.length, db.tables.calendly_events[0].team_notified_at], ["no_invitee", 0, null])
+    }
 
     // A reschedule is announced as one.
     {
@@ -938,6 +1166,45 @@ async function main() {
       ok("reschedule: subject says so", sent[0]?.subject.startsWith("Meeting Rescheduled: Jane Doe"))
       ok("reschedule: email shows what it moved from", sent[0]?.html.includes("Moved from:"))
     }
+  }
+
+  // 19b. A name-only match may be SHOWN to people; it must not change Karbon.
+  {
+    const prevKey = process.env.KARBON_ACCESS_KEY
+    const prevTok = process.env.KARBON_BEARER_TOKEN
+    process.env.KARBON_ACCESS_KEY = "test"
+    process.env.KARBON_BEARER_TOKEN = "test"
+    const mk = () =>
+      fakeSupabase(
+        karbonTables({
+          prospect_submissions: [{ id: "pr-1", contact_id: "c-1", karbon_work_item_key: "WI-name" }],
+          calendly_event_clients: [],
+        }),
+      )
+    const live = { "WI-name": { WorkType: "TAX | Individual (1040)", PrimaryStatus: "InProgress", SecondaryStatus: "Lead | Awaiting Intake" } }
+
+    let karbon = fakeKarbon({ workItems: live })
+    const byName = await runBookingFollowUps(mk().client, { eventId: "ev-x", contactId: "c-1", matchMethod: "name" })
+    karbon.restore()
+    check("name-only match: Karbon is not touched", [karbon.calls.length, byName.karbonAdvanced], [0, []])
+
+    karbon = fakeKarbon({ workItems: live })
+    const byEmail = await runBookingFollowUps(mk().client, { eventId: "ev-x", contactId: "c-1", matchMethod: "email" })
+    karbon.restore()
+    check("email match: the work item is advanced", byEmail.karbonAdvanced, ["WI-name"])
+
+    // The sync linked the invitee earlier; the method is read off the link row.
+    const dbLinked = mk()
+    dbLinked.tables.calendly_event_clients.push({ calendly_event_id: "ev-x", contact_id: "c-1", match_method: "name" })
+    karbon = fakeKarbon({ workItems: live })
+    const fromRow = await runBookingFollowUps(dbLinked.client, { eventId: "ev-x", contactId: "c-1" })
+    karbon.restore()
+    check("method read from the link row: still not touched", [karbon.calls.length, fromRow.karbonAdvanced], [0, []])
+
+    if (prevKey === undefined) delete process.env.KARBON_ACCESS_KEY
+    else process.env.KARBON_ACCESS_KEY = prevKey
+    if (prevTok === undefined) delete process.env.KARBON_BEARER_TOKEN
+    else process.env.KARBON_BEARER_TOKEN = prevTok
   }
 
   // 20. Research helpers + the email itself.

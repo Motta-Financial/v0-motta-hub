@@ -59,6 +59,18 @@ export interface BookingForResearch {
   inviteePhone: string | null
   questionsAndAnswers: BookingQA[]
   contactId: string | null
+  /**
+   * The Hub business the invitee was matched to when no PERSON matched —
+   * someone booking from a company mailbox the Hub holds on the
+   * organization record. Null whenever `contactId` is set.
+   */
+  organizationId?: string | null
+  /**
+   * How the invitee was tied to the Hub record: "email", "name_phone",
+   * or "name" (the only contact with that name — a suggestion, not a
+   * certainty, and the email says so).
+   */
+  matchMethod?: string | null
   /** True when this booking is what created the Hub contact. */
   wasNewContact: boolean
   rescheduled: boolean
@@ -300,16 +312,16 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  */
 async function loadWorkAndProposals(
   supabase: SupabaseClient,
-  contactId: string,
+  contactId: string | null,
   organizationIds: string[],
 ): Promise<{ openWorkItems: OpenWorkItem[]; activeProposals: ActiveProposal[] }> {
   try {
+    // Only ever built from uuids we validated — never from invitee text.
     const orgs = inList(organizationIds)
-    const scope = UUID_RE.test(contactId)
-      ? orgs
-        ? `contact_id.eq.${contactId},organization_id.in.(${orgs})`
-        : `contact_id.eq.${contactId}`
-      : null
+    const parts: string[] = []
+    if (contactId && UUID_RE.test(contactId)) parts.push(`contact_id.eq.${contactId}`)
+    if (orgs) parts.push(`organization_id.in.(${orgs})`)
+    const scope = parts.join(",")
     if (!scope) return { openWorkItems: [], activeProposals: [] }
 
     const [{ data: workItems }, { data: proposals }] = await Promise.all([
@@ -424,6 +436,7 @@ async function loadIntakeOnFile(
   supabase: SupabaseClient,
   contactId: string | null,
   email: string | null,
+  organizationId: string | null = null,
 ): Promise<IntakeOnFile | null> {
   try {
     let intake: Record<string, any> | null = null
@@ -442,6 +455,16 @@ async function loadIntakeOnFile(
         .from("jotform_intake_submissions")
         .select(INTAKE_COLUMNS)
         .ilike("submitter_email", escapeLike(email))
+        .order("jotform_created_at", { ascending: false, nullsFirst: false })
+        .limit(1)
+        .maybeSingle()
+      intake = (data as Record<string, any> | null) ?? null
+    }
+    if (!intake && organizationId) {
+      const { data } = await supabase
+        .from("jotform_intake_submissions")
+        .select(INTAKE_COLUMNS)
+        .eq("organization_id", organizationId)
         .order("jotform_created_at", { ascending: false, nullsFirst: false })
         .limit(1)
         .maybeSingle()
@@ -548,17 +571,24 @@ async function loadPastMeetings(
   supabase: SupabaseClient,
   contactId: string | null,
   currentEventId: string,
+  organizationId: string | null = null,
 ): Promise<PastMeeting[]> {
-  if (!contactId) return []
+  if (!contactId && !organizationId) return []
   try {
-    const { data: invitees } = await supabase
-      .from("calendly_invitees")
-      .select("calendly_event_id")
-      .eq("contact_id", contactId)
-      .not("calendly_event_id", "is", null)
-      .limit(200)
+    const { data: linked } = contactId
+      ? await supabase
+          .from("calendly_invitees")
+          .select("calendly_event_id")
+          .eq("contact_id", contactId)
+          .not("calendly_event_id", "is", null)
+          .limit(200)
+      : await supabase
+          .from("calendly_event_clients")
+          .select("calendly_event_id")
+          .eq("organization_id", organizationId as string)
+          .limit(200)
     const ids = Array.from(
-      new Set((invitees ?? []).map((r) => r.calendly_event_id as string).filter((id) => id !== currentEventId)),
+      new Set((linked ?? []).map((r) => r.calendly_event_id as string).filter((id) => id && id !== currentEventId)),
     )
     if (ids.length === 0) return []
 
@@ -687,7 +717,7 @@ function classifyRelationship(
   profile: ClientProfileSummary | null,
   linkedBusinesses: LinkedBusiness[],
 ): Relationship {
-  if (booking.wasNewContact || !booking.contactId) return "new_prospect"
+  if (booking.wasNewContact || (!booking.contactId && !booking.organizationId)) return "new_prospect"
   if (hasClientHistory(profile) || linkedBusinesses.some((b) => b.isClient)) return "existing_client"
   if (!profile) return "prospect"
   return profile.isProspect || profile.totalWorkItems === 0 ? "prospect" : "existing_client"
@@ -698,10 +728,15 @@ export async function gatherMeetingResearch(
   supabase: SupabaseClient,
   booking: BookingForResearch,
 ): Promise<MeetingResearch> {
+  // The Hub record this booking belongs to: the person, or — when the
+  // invitee matched a business mailbox and no person — the business.
+  const organizationId = booking.contactId ? null : (booking.organizationId ?? null)
+  const clientId = booking.contactId ?? organizationId
+
   let profile: ClientProfileSummary | null = null
-  if (booking.contactId) {
+  if (clientId) {
     try {
-      profile = await getClientProfile(booking.contactId)
+      profile = await getClientProfile(clientId)
     } catch (err) {
       console.error("[calendly/research] getClientProfile failed:", err)
     }
@@ -710,15 +745,15 @@ export async function gatherMeetingResearch(
   const linkedBusinesses = await loadLinkedBusinesses(supabase, booking.contactId)
 
   const [work, intake, pastMeetings] = await Promise.all([
-    booking.contactId
+    clientId
       ? loadWorkAndProposals(
           supabase,
           booking.contactId,
-          linkedBusinesses.map((b) => b.id),
+          organizationId ? [organizationId] : linkedBusinesses.map((b) => b.id),
         )
       : Promise.resolve({ openWorkItems: [] as OpenWorkItem[], activeProposals: [] as ActiveProposal[] }),
-    loadIntakeOnFile(supabase, booking.contactId, booking.inviteeEmail),
-    loadPastMeetings(supabase, booking.contactId, booking.eventId),
+    loadIntakeOnFile(supabase, booking.contactId, booking.inviteeEmail, organizationId),
+    loadPastMeetings(supabase, booking.contactId, booking.eventId, organizationId),
   ])
 
   const web = await researchOnTheWeb(booking, profile, intake, linkedBusinesses)

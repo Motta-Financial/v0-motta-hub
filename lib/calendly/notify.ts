@@ -22,7 +22,8 @@
  * One email per booking, ever. The send is claimed atomically on
  * `calendly_events.team_notified_at`, so the real-time webhook, Calendly's
  * own retries and the cron backstop can all call this for the same booking
- * and exactly one of them sends.
+ * and exactly one of them sends. The claim is taken only once the brief is
+ * written, so a run that is cut off while researching loses nothing.
  */
 
 import { createAdminClient } from "@/lib/supabase/server"
@@ -48,6 +49,21 @@ const FIRM_TZ = () => firmConfigSync().timezone || "America/New_York"
 export interface NotifyBookingOptions {
   /** `calendly_events.id` (internal Hub uuid). */
   eventId: string
+  /**
+   * Calendly URI of the invitee whose booking triggered this. On a group
+   * event the email is about THAT person; without it (the cron backstop)
+   * the earliest active invitee is used.
+   */
+  inviteeUri?: string | null
+  /**
+   * The Hub contact the caller resolved this invitee to. Preferred over
+   * re-reading it from the invitee row, which a concurrent sync can lag.
+   */
+  contactId?: string | null
+  /** The Hub business the invitee matched when no person did. */
+  organizationId?: string | null
+  /** How the invitee was matched ("email" | "name_phone" | "name"). */
+  matchMethod?: string | null
   /**
    * True when THIS booking created the Hub contact. The webhook knows; the
    * cron backstop leaves it undefined and it is inferred from the contact.
@@ -112,6 +128,10 @@ export interface MeetingBookedEmailModel {
   inviteeEmail: string | null
   inviteePhone: string | null
   contactId: string | null
+  /** The matched business, when the invitee matched no person. */
+  organizationId?: string | null
+  /** How the invitee was matched to the Hub record. */
+  matchMethod?: string | null
   rescheduled: boolean
   /** Start of the meeting this one replaces, when it is a reschedule. */
   previousStartTime: string | null
@@ -246,7 +266,22 @@ export function buildMeetingBookedEmailHtml(m: MeetingBookedEmailModel): string 
   const app = APP_URL()
   const { research, brief } = m
   const badge = RELATIONSHIP_BADGE[research.relationship]
-  const clientUrl = m.contactId ? `${app}/clients/${encodeURIComponent(m.contactId)}` : null
+  const clientId = m.contactId ?? m.organizationId ?? null
+  const clientUrl = clientId ? `${app}/clients/${encodeURIComponent(clientId)}` : null
+
+  // How sure are we that this Hub record is the person who booked? An
+  // email match is exact. The other two are stated, never implied.
+  const matchCaution =
+    research.relationship === "new_prospect"
+      ? ""
+      : m.matchMethod === "name"
+        ? "Matched to this Hub record by name only — the address they booked with is not on file. Check it is the same person before relying on the history below."
+        : !m.contactId && m.organizationId
+          ? "They booked from an address on file for this business, so the history below is the business's. The person themselves is not a Hub contact yet."
+          : ""
+  const matchCautionBlock = matchCaution
+    ? `<div style="background:#FEF3C7;border-radius:6px;padding:10px 14px;margin:0 0 20px;"><p style="margin:0;font-size:13px;color:#92400E;line-height:1.55;">${escapeHtml(matchCaution)}</p></div>`
+    : ""
   const calendarUrl = `${app}/meetings/calendar`
   const joinUrl = safeUrl(m.joinUrl)
 
@@ -545,6 +580,7 @@ export function buildMeetingBookedEmailHtml(m: MeetingBookedEmailModel): string 
                 ${m.locationLabel ? `<p style="margin:0;font-size:13px;color:#6B7280;">${escapeHtml(m.locationLabel)}</p>` : ""}
               </div>
 
+              ${matchCautionBlock}
               ${briefBlock}
               ${teamBlock}
               ${noteBlock}
@@ -691,9 +727,22 @@ async function inferWasNewContact(
  * hasn't opted out of the `meeting_booked` category.
  *
  * Safe to call more than once for the same booking, and from more than one
- * place at once: the send is claimed with a single conditional UPDATE on
- * `team_notified_at`, so exactly one caller proceeds. If the mail provider
- * accepts nothing, the claim is released so a later sweep can retry.
+ * place at once. The order of operations is what makes that true AND keeps
+ * a booking from being lost:
+ *
+ *   1. Read the booking, its invitee and the audience. Nothing is claimed
+ *      yet, so every early exit leaves the booking untouched for a later
+ *      pass.
+ *   2. Research and write the brief. This is the slow part (database
+ *      reads, a web search, a model call) and the part most likely to be
+ *      cut off by a function timeout — so it also happens BEFORE the claim.
+ *      A run that dies here costs nothing: the cron backstop picks the
+ *      booking up again.
+ *   3. Claim the send with one conditional UPDATE on `team_notified_at`.
+ *      Of any number of concurrent callers Postgres lets exactly one
+ *      through; the others stop here, having wasted only a research pass.
+ *   4. Send — a single batch request. If the provider accepts nothing the
+ *      claim is released so the backstop can retry.
  *
  * Never throws.
  */
@@ -708,6 +757,23 @@ export async function notifyTeamOfNewBooking(
   const write = deps.write ?? writeMeetingBrief
   let claimed = false
 
+  /** Compare-and-set on `team_notified_at`. Returns the row when WE won. */
+  const claim = async (): Promise<{ status: string | null } | null | "error"> => {
+    const { data, error } = await supabase
+      .from("calendly_events")
+      .update({ team_notified_at: new Date().toISOString() })
+      .eq("id", options.eventId)
+      .is("team_notified_at", null)
+      .select("id, status")
+    if (error) {
+      console.error("[calendly/notify] claim failed:", error.message)
+      return "error"
+    }
+    const row = (data?.[0] as { status: string | null } | undefined) ?? null
+    if (row) claimed = true
+    return row
+  }
+
   const release = async () => {
     if (!claimed) return
     claimed = false
@@ -719,32 +785,20 @@ export async function notifyTeamOfNewBooking(
   }
 
   try {
-    // ── Atomic claim ──────────────────────────────────────────────────
-    // `WHERE team_notified_at IS NULL` makes this a compare-and-set: of
-    // any number of concurrent callers, Postgres lets exactly one through.
-    const { data: claimedRows, error: claimErr } = await supabase
+    // ── 1. The booking ────────────────────────────────────────────────
+    const { data: eventRow, error: eventErr } = await supabase
       .from("calendly_events")
-      .update({ team_notified_at: new Date().toISOString() })
+      .select(`${EVENT_COLUMNS}, team_notified_at`)
       .eq("id", options.eventId)
-      .is("team_notified_at", null)
-      .select(EVENT_COLUMNS)
-
-    if (claimErr) {
-      console.error("[calendly/notify] claim failed:", claimErr.message)
+      .maybeSingle()
+    if (eventErr) {
+      console.error("[calendly/notify] event load failed:", eventErr.message)
       return { sent: false, recipientCount: 0, reason: "error" }
     }
-    const event = (claimedRows?.[0] as unknown as BookingEventRow | undefined) ?? null
-    if (!event) {
-      const { data: exists } = await supabase
-        .from("calendly_events")
-        .select("id")
-        .eq("id", options.eventId)
-        .maybeSingle()
-      return { sent: false, recipientCount: 0, reason: exists ? "already_notified" : "event_not_found" }
-    }
-    claimed = true
-
-    // A cancelled meeting is not news. Keep the claim so nothing re-sends.
+    const event = (eventRow as unknown as (BookingEventRow & { team_notified_at: string | null }) | null) ?? null
+    if (!event) return { sent: false, recipientCount: 0, reason: "event_not_found" }
+    if (event.team_notified_at) return { sent: false, recipientCount: 0, reason: "already_notified" }
+    // A cancelled meeting is not news.
     if (event.status && event.status !== "active") {
       return { sent: false, recipientCount: 0, reason: "not_active" }
     }
@@ -756,17 +810,29 @@ export async function notifyTeamOfNewBooking(
       .eq("calendly_event_id", event.id)
       .order("calendly_created_at", { ascending: true })
     const invitees = (inviteeRows ?? []) as unknown as BookingInviteeRow[]
-    const invitee = invitees.find((i) => (i.status ?? "active") === "active") ?? invitees[0] ?? null
+    const isActive = (i: BookingInviteeRow) => (i.status ?? "active") === "active"
+    const invitee =
+      // The person whose booking triggered this, when the caller knows…
+      (options.inviteeUri
+        ? invitees.find((i) => i.calendly_uri === options.inviteeUri && isActive(i))
+        : undefined) ??
+      // …otherwise the earliest invitee still attending.
+      invitees.find(isActive) ??
+      null
     if (!invitee) {
-      // The event landed before its invitee did — let a later pass retry.
-      await release()
+      // The event landed before its invitee did (or everyone on it has
+      // cancelled) — nothing was claimed, so a later pass simply retries.
       return { sent: false, recipientCount: 0, reason: "no_invitee" }
     }
 
     const rescheduled = !!invitee.old_invitee_uri
+    // What the caller resolved wins over the invitee row (see the option).
+    const contactId = options.contactId ?? invitee.contact_id ?? null
     const wasNewContact =
       options.wasNewContact ??
-      (await inferWasNewContact(supabase, invitee.contact_id, event.calendly_created_at))
+      (options.organizationId && !contactId
+        ? false
+        : await inferWasNewContact(supabase, contactId, event.calendly_created_at))
 
     const questionsAndAnswers: BookingQA[] = (invitee.questions_answers ?? [])
       .map((qa) => ({ question: String(qa?.question ?? ""), answer: String(qa?.answer ?? "") }))
@@ -783,7 +849,9 @@ export async function notifyTeamOfNewBooking(
       inviteeEmail: invitee.email,
       inviteePhone: phoneFromInvitee(invitee),
       questionsAndAnswers,
-      contactId: invitee.contact_id,
+      contactId,
+      organizationId: contactId ? null : (options.organizationId ?? null),
+      matchMethod: options.matchMethod ?? null,
       wasNewContact,
       rescheduled,
     }
@@ -794,23 +862,33 @@ export async function notifyTeamOfNewBooking(
     // ALFRED doesn't need to email itself.
     const { data: teamMembers, error: tmErr } = await supabase
       .from("team_members")
-      .select("id")
+      .select("id, email")
       .eq("is_active", true)
       .eq("is_service_account", false)
       .not("email", "is", null)
     if (tmErr || !teamMembers?.length) {
       console.error("[calendly/notify] failed to fetch team members:", tmErr)
-      await release()
       return { sent: false, recipientCount: 0, reason: "error" }
     }
-    const teamMemberIds = teamMembers.map((tm) => tm.id as string)
+    // One email per mailbox: two teammate rows can share an address.
+    const seenEmails = new Set<string>()
+    const teamMemberIds: string[] = []
+    for (const tm of teamMembers) {
+      const key = String(tm.email ?? "").trim().toLowerCase()
+      if (!key || seenEmails.has(key)) continue
+      seenEmails.add(key)
+      teamMemberIds.push(tm.id as string)
+    }
     const eligible = await resolveRecipients(teamMemberIds, "meeting_booked")
     if (eligible.length === 0) {
-      // Everyone opted out — nothing to retry, keep the claim.
+      // Either everyone opted out or the preference lookup failed — the
+      // helper returns an empty list for both. Nothing is claimed, so a
+      // transient failure is retried by the next pass; a genuine
+      // all-opted-out firm costs three small queries per pass for a day.
       return { sent: false, recipientCount: 0, reason: "no_recipients" }
     }
 
-    // ── Research + brief (best-effort; both degrade, neither throws) ──
+    // ── 2. Research + brief (best-effort; both degrade, neither throws) ──
     const research = await gather(supabase, booking)
     const brief = await write(booking, research)
 
@@ -826,18 +904,31 @@ export async function notifyTeamOfNewBooking(
       inviteeEmail: booking.inviteeEmail,
       inviteePhone: booking.inviteePhone,
       contactId: booking.contactId,
+      organizationId: booking.organizationId ?? null,
+      matchMethod: booking.matchMethod ?? null,
       rescheduled,
       previousStartTime: rescheduled ? await previousStartTime(supabase, invitee.old_invitee_uri) : null,
       research,
       brief,
     }
+    const subject = buildMeetingBookedSubject(model)
+    const html = buildMeetingBookedEmailHtml(model)
 
-    const result = await send({
-      category: "meeting_booked",
-      teamMemberIds,
-      subject: buildMeetingBookedSubject(model),
-      html: buildMeetingBookedEmailHtml(model),
-    })
+    // ── 3. Claim ──────────────────────────────────────────────────────
+    const won = await claim()
+    if (won === "error") return { sent: false, recipientCount: 0, reason: "error" }
+    if (!won) {
+      // Another trigger announced it while we were researching.
+      return { sent: false, recipientCount: 0, reason: "already_notified" }
+    }
+    if (won.status && won.status !== "active") {
+      // Cancelled in the minute it took to write the brief. Keep the
+      // claim: there is nothing to announce and nothing to retry.
+      return { sent: false, recipientCount: 0, reason: "not_active" }
+    }
+
+    // ── 4. Send ───────────────────────────────────────────────────────
+    const result = await send({ category: "meeting_booked", teamMemberIds, subject, html })
 
     if (result.sent === 0) {
       // The provider accepted nothing (outage / rate limit). Release so
@@ -853,6 +944,8 @@ export async function notifyTeamOfNewBooking(
     return { sent: true, recipientCount: result.sent }
   } catch (err) {
     console.error("[calendly/notify] notifyTeamOfNewBooking failed:", err)
+    // Only ever true between the claim and the provider's answer — i.e.
+    // the send itself threw, so nothing went out.
     await release()
     return { sent: false, recipientCount: 0, reason: "error" }
   }
