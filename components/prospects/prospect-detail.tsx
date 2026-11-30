@@ -50,9 +50,14 @@ import {
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { DownloadFormPdfButton } from "@/components/forms/download-form-pdf-button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { TaxWorkItemPreview } from "@/components/karbon/tax-work-item-preview"
+import { KarbonSetupNotice } from "@/components/karbon/karbon-setup-notice"
+import type { FinalizeWorkItemResult } from "@/lib/karbon/finalize-work-item"
+import { defaultProspectTaxYear } from "@/lib/karbon/tax-work-item-defaults"
 import {
   Select,
   SelectContent,
@@ -204,11 +209,15 @@ export function ProspectDetail({ prospectId }: { prospectId: string }) {
   const [notesDraft, setNotesDraft] = useState("")
   const [notesDirty, setNotesDirty] = useState(false)
 
+  // Karbon work item year = the TAX year the return covers (last year
+  // during filing season, otherwise this year). Stays editable.
   const [fiscalYearDraft, setFiscalYearDraft] = useState(
-    () => String(new Date().getUTCFullYear()),
+    () => String(defaultProspectTaxYear()),
   )
   const [creatingWorkItem, setCreatingWorkItem] = useState(false)
   const [workItemError, setWorkItemError] = useState<string | null>(null)
+  // What the Hub set in Karbon right after creating the work item.
+  const [workItemSetup, setWorkItemSetup] = useState<FinalizeWorkItemResult | null>(null)
 
   const [returnTypeDraft, setReturnTypeDraft] = useState<string>("IND")
   const [returnYearDraft, setReturnYearDraft] = useState(defaultReturnTaxYear)
@@ -225,8 +234,9 @@ export function ProspectDetail({ prospectId }: { prospectId: string }) {
       setNotesDraft(prospect.triage_notes ?? "")
       setNotesDirty(false)
       setWorkItemError(null)
+      setWorkItemSetup(null)
       setCreatingWorkItem(false)
-      setFiscalYearDraft(String(new Date().getUTCFullYear()))
+      setFiscalYearDraft(String(defaultProspectTaxYear()))
       setReturnYearDraft(defaultReturnTaxYear())
       setTaxReturnError(null)
       setTaxReturnResult(null)
@@ -286,6 +296,7 @@ export function ProspectDetail({ prospectId }: { prospectId: string }) {
       if (!res.ok) {
         throw new Error(json?.error || `Karbon work item failed (${res.status})`)
       }
+      setWorkItemSetup((json?.finalize as FinalizeWorkItemResult | null | undefined) ?? null)
       await mutate()
     } catch (err: any) {
       console.error("[v0] create prospect karbon work item error:", err)
@@ -356,7 +367,10 @@ export function ProspectDetail({ prospectId }: { prospectId: string }) {
     <div className="mx-auto max-w-3xl space-y-6 p-6">
       {/* Page header */}
       <header className="space-y-1">
-        <h1 className="text-2xl font-semibold tracking-tight text-foreground">{displayName}</h1>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">{displayName}</h1>
+          <DownloadFormPdfButton kind="prospect" id={prospect.id} />
+        </div>
         <p className="text-sm text-muted-foreground">
           Internal prospect captured by{" "}
           <span className="font-medium text-foreground">
@@ -542,6 +556,11 @@ export function ProspectDetail({ prospectId }: { prospectId: string }) {
                   )}
                 </div>
               </div>
+              {workItemSetup ? (
+                <div className="mt-2">
+                  <KarbonSetupNotice finalize={workItemSetup} />
+                </div>
+              ) : null}
             </div>
           ) : (
             <>
@@ -587,6 +606,11 @@ export function ProspectDetail({ prospectId }: { prospectId: string }) {
                   TAX | Individual (1040) | {prospect.submitter_last_name ?? "Last"},{" "}
                   {prospect.submitter_first_name ?? "First"} | {fiscalYearDraft.trim() || "—"}
                 </div>
+                <TaxWorkItemPreview
+                  kind="1040"
+                  fiscalYear={fiscalYearDraft}
+                  className="mt-2 text-[11px] leading-relaxed text-muted-foreground"
+                />
               </div>
 
               {workItemError && (

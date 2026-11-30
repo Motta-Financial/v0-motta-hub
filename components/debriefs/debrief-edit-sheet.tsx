@@ -26,6 +26,7 @@ import { Loader2, Plus, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
+import { DownloadFormPdfButton } from "@/components/forms/download-form-pdf-button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -329,6 +330,10 @@ export function DebriefEditSheet({ debrief, open, onOpenChange, onSaved }: Props
           <SheetDescription>
             Backfill missing fields, fix the client mapping, or update notes and action items.
           </SheetDescription>
+          <div className="pt-1">
+            {/* The saved version; save first to include unsaved edits. */}
+            <DownloadFormPdfButton kind="debrief" id={debrief?.id} />
+          </div>
         </SheetHeader>
 
         <div className="flex flex-col gap-6 py-4">

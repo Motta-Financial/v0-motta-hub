@@ -5,6 +5,7 @@ import Link from "next/link"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { DownloadFormPdfButton } from "@/components/forms/download-form-pdf-button"
 import { Input } from "@/components/ui/input"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -549,6 +550,7 @@ export default function DebriefsView() {
                               >
                                 <Pencil className="h-4 w-4" />
                               </Button>
+                              <DownloadFormPdfButton kind="debrief" id={debrief.id} iconOnly variant="ghost" />
                               {karbonWorkUrl && (
                                 <Button
                                   variant="ghost"
@@ -590,6 +592,11 @@ export default function DebriefsView() {
                   ? ` - ${resolveClientName(selectedDebrief)}`
                   : ""}
               </DialogDescription>
+              {selectedDebrief ? (
+                <div className="pt-1">
+                  <DownloadFormPdfButton kind="debrief" id={selectedDebrief.id} />
+                </div>
+              ) : null}
             </DialogHeader>
 
             {selectedDebrief && (
