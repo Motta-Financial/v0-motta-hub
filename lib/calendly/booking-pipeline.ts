@@ -228,6 +228,35 @@ export function resolveEventHost(
  * Invitee → Hub contact
  * ─────────────────────────────────────────────────────────────────────── */
 
+/**
+ * Open (or reuse) the client's single open Deal and mark it
+ * `meeting_scheduled`. Idempotent and monotonic: a second booking on a
+ * deal that has already been debriefed is a no-op, never a regression.
+ * Never throws.
+ */
+export async function ensureMeetingDeal(
+  supabase: SupabaseClient,
+  client: { contactId?: string | null; organizationId?: string | null },
+  title: string,
+): Promise<void> {
+  if (!client.contactId && !client.organizationId) return
+  try {
+    const deal = await findOrCreateDeal(
+      {
+        contactId: client.contactId ?? null,
+        organizationId: client.contactId ? null : (client.organizationId ?? null),
+        title,
+        source: "calendly",
+      },
+      { supabase },
+    )
+    const moved = await advanceDealStage(supabase, deal.deal_id, "meeting_scheduled")
+    if (moved.advanced) console.log(`[calendly] deal ${deal.deal_id} stage ${moved.reason}`)
+  } catch (err) {
+    console.error("[calendly] deal create failed (non-blocking):", err)
+  }
+}
+
 export interface InviteeContactResolution {
   contactId: string | null
   /**
@@ -339,16 +368,7 @@ export async function resolveInviteeContact(
     if (linkErr && (linkErr as { code?: string }).code !== "23505") {
       console.warn("[calendly] auto organization link insert warning:", linkErr.message)
     }
-    try {
-      const deal = await findOrCreateDeal(
-        { organizationId, title: invitee.name ?? invitee.email ?? "Calendly booking", source: "calendly" },
-        { supabase },
-      )
-      const moved = await advanceDealStage(supabase, deal.deal_id, "meeting_scheduled")
-      if (moved.advanced) console.log(`[calendly] deal ${deal.deal_id} stage ${moved.reason}`)
-    } catch (err) {
-      console.error("[calendly] deal create failed (non-blocking):", err)
-    }
+    await ensureMeetingDeal(supabase, { organizationId }, invitee.name ?? invitee.email ?? "Calendly booking")
   }
 
   if (contactId && calendlyEventId) {
@@ -358,23 +378,7 @@ export async function resolveInviteeContact(
       matchMethod: matchMethod ?? "email",
     })
 
-    // Open (or reuse) the contact's single open Deal, and mark it
-    // `meeting_scheduled`. Monotonic: a second booking on an already
-    // debriefed deal is a no-op rather than a regression.
-    try {
-      const deal = await findOrCreateDeal(
-        {
-          contactId,
-          title: invitee.name ?? invitee.email ?? "Calendly Prospect",
-          source: "calendly",
-        },
-        { supabase },
-      )
-      const moved = await advanceDealStage(supabase, deal.deal_id, "meeting_scheduled")
-      if (moved.advanced) console.log(`[calendly] deal ${deal.deal_id} stage ${moved.reason}`)
-    } catch (err) {
-      console.error("[calendly] deal create failed (non-blocking):", err)
-    }
+    await ensureMeetingDeal(supabase, { contactId }, invitee.name ?? invitee.email ?? "Calendly Prospect")
   }
 
   return { contactId, organizationId, matchMethod, wasNewContact }
@@ -751,6 +755,16 @@ export async function announceUnnotifiedBookings(
               .eq("id", invitee.id)
           }
           await Promise.allSettled(deferred)
+        } else {
+          // The sync had already matched this invitee, but the sync only
+          // links — it is the webhook that opens the deal and moves it to
+          // `meeting_scheduled`. Without this a booking the webhook missed
+          // would leave the opportunity sitting at `new`.
+          await ensureMeetingDeal(
+            supabase,
+            { contactId },
+            (invitee.name as string | null) ?? (invitee.email as string | null) ?? "Calendly Prospect",
+          )
         }
 
         const intakeSubmissionId = await attributeBookingToIntake(

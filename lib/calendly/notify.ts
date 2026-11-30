@@ -826,13 +826,20 @@ export async function notifyTeamOfNewBooking(
     }
 
     const rescheduled = !!invitee.old_invitee_uri
-    // What the caller resolved wins over the invitee row (see the option).
-    const contactId = options.contactId ?? invitee.contact_id ?? null
+    // What the caller resolved (contact, business, match method, "new
+    // contact") describes the invitee IT named. If that invitee has since
+    // cancelled, or isn't on file, and we fell back to another attendee of
+    // a group event, none of it applies — carrying it over would put one
+    // person's name next to another client's history in a firm-wide email.
+    const callerMeansThisInvitee = !options.inviteeUri || invitee.calendly_uri === options.inviteeUri
+    const resolved = callerMeansThisInvitee
+      ? options
+      : ({ eventId: options.eventId } as NotifyBookingOptions)
+    const contactId = resolved.contactId ?? invitee.contact_id ?? null
+    const organizationId = contactId ? null : (resolved.organizationId ?? null)
     const wasNewContact =
-      options.wasNewContact ??
-      (options.organizationId && !contactId
-        ? false
-        : await inferWasNewContact(supabase, contactId, event.calendly_created_at))
+      resolved.wasNewContact ??
+      (organizationId ? false : await inferWasNewContact(supabase, contactId, event.calendly_created_at))
 
     const questionsAndAnswers: BookingQA[] = (invitee.questions_answers ?? [])
       .map((qa) => ({ question: String(qa?.question ?? ""), answer: String(qa?.answer ?? "") }))
@@ -850,8 +857,8 @@ export async function notifyTeamOfNewBooking(
       inviteePhone: phoneFromInvitee(invitee),
       questionsAndAnswers,
       contactId,
-      organizationId: contactId ? null : (options.organizationId ?? null),
-      matchMethod: options.matchMethod ?? null,
+      organizationId,
+      matchMethod: resolved.matchMethod ?? null,
       wasNewContact,
       rescheduled,
     }

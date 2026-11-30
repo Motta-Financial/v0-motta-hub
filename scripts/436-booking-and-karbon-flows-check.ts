@@ -1102,6 +1102,20 @@ async function main() {
       await notifyTeamOfNewBooking({ eventId: "ev-1", inviteeUri: "https://api.calendly.com/unknown" }, deps(db, "all"))
       ok("unknown invitee uri: falls back to the earliest active invitee", sent[0]?.subject.includes("Jane Doe"))
     }
+    // …and when it falls back, what the caller resolved for the OTHER
+    // invitee must not be attached to this one (two clients in one brief).
+    {
+      const db = mkDb()
+      sent.length = 0
+      let seen: BookingForResearch | null = null
+      await notifyTeamOfNewBooking(
+        { eventId: "ev-1", inviteeUri: "https://api.calendly.com/gone", contactId: "c-OTHER", matchMethod: "name", wasNewContact: true },
+        { ...deps(db, "all"), gather: async (_s: unknown, b: BookingForResearch) => { seen = b; return sampleResearch() } },
+      )
+      const b = seen as BookingForResearch | null
+      check("fallback invitee keeps ITS OWN contact, not the named invitee's", [b?.inviteeName, b?.contactId, b?.matchMethod ?? null, b?.wasNewContact], ["Jane Doe", "c-1", null, false])
+      ok("…and the email links to the right client", sent[0]?.html.includes("/clients/c-1") && !sent[0]?.html.includes("c-OTHER"))
+    }
 
     // Two teammate rows sharing a mailbox get one email, not two.
     {
