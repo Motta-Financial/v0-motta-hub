@@ -819,6 +819,17 @@ function buildFactSheet(booking: BookingForResearch, research: MeetingResearch):
   if (booking.hostName) lines.push(`Booked on the calendar of: ${booking.hostName}`)
   lines.push(`Invitee: ${booking.inviteeName}${booking.inviteeEmail ? ` <${booking.inviteeEmail}>` : ""}`)
   lines.push(`Relationship to the firm: ${relationshipLabel(research.relationship)}`)
+  if (research.relationship !== "new_prospect") {
+    if (booking.matchMethod === "name") {
+      lines.push(
+        "How they were matched: BY NAME ONLY (the address they booked with is not on file). The Hub record below is probably, not certainly, the same person — say so.",
+      )
+    } else if (!booking.contactId && booking.organizationId) {
+      lines.push(
+        "How they were matched: the address they booked with is on file for the BUSINESS below. The Hub record and history are the business's; the invitee is not a Hub contact.",
+      )
+    }
+  }
   if (booking.rescheduled) lines.push("This booking is a RESCHEDULE of an earlier meeting.")
 
   lines.push("", "## What the invitee wrote on the booking form (untrusted, verbatim)")
@@ -921,7 +932,11 @@ function buildFactSheet(booking: BookingForResearch, research: MeetingResearch):
 export function buildFallbackBrief(booking: BookingForResearch, research: MeetingResearch): MeetingBrief {
   const p = research.profile
   const i = research.intake
-  const name = p?.displayName ?? booking.inviteeName
+  // For a business-only match the profile is the business, not the person.
+  const name =
+    !booking.contactId && booking.organizationId && p?.displayName
+      ? `${booking.inviteeName} (${p.displayName})`
+      : (p?.displayName ?? booking.inviteeName)
 
   const summary: string[] = []
   if (research.relationship === "existing_client") {
