@@ -132,6 +132,34 @@ const orgFromList: any = mapKarbonOrganizationToSupabase({
 check("org list: entity_type key not written", "entity_type" in orgFromList, false)
 check("org list: fiscal month key not written", "fiscal_year_end_month" in orgFromList, false)
 check("org list: contact type still written", orgFromList.contact_type, "Client")
+// A list-shaped payload must not carry ANY column whose only source is the
+// detail fetch — an upsert would overwrite the stored value with NULL.
+for (const column of [
+  "legal_name",
+  "trading_name",
+  "incorporation_state",
+  "incorporation_date",
+  "ein",
+  "business_number",
+  "tax_number",
+  "gst_number",
+  "client_owner_key",
+  "client_manager_key",
+]) {
+  check(`org list: ${column} key not written`, column in orgFromList, false)
+}
+check("org detail: trading name key written", "trading_name" in orgDetail, true)
+check("org detail: owner key written", "client_owner_key" in orgDetail, true)
+const orgDetailNoOwner: any = mapKarbonOrganizationToSupabase({
+  OrganizationKey: "EXORG0000004",
+  FullName: "No Owner Yet LLC",
+  ClientOwner: null,
+  ClientManager: null,
+  AccountingDetail: {},
+})
+check("org detail: an owner Karbon cleared is written as NULL", orgDetailNoOwner.client_owner_key, null)
+check("org detail: cleared owner key is present", "client_owner_key" in orgDetailNoOwner, true)
+check("org detail: empty AccountingDetail still clears a removed EIN", orgDetailNoOwner.ein, null)
 
 // ── 4. Contacts ───────────────────────────────────────────────────────
 const contact: any = mapKarbonContactToSupabase({

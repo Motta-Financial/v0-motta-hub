@@ -1,5 +1,9 @@
 import { type NextRequest, NextResponse } from "next/server"
-import { isPersonalIdentifierType, toCalendarMonth } from "@/lib/karbon/mappers/organization"
+import {
+  dropUnsentOrganizationColumns,
+  isPersonalIdentifierType,
+  toCalendarMonth,
+} from "@/lib/karbon/mappers/organization"
 import { getKarbonCredentials, karbonFetchAll } from "@/lib/karbon-api"
 import { tryCreateAdminClient } from "@/lib/supabase/server"
 
@@ -123,7 +127,7 @@ function mapKarbonOrganizationToSupabase(org: any) {
   // ============================================
   // FINAL MAPPING
   // ============================================
-  return {
+  return dropUnsentOrganizationColumns({
     karbon_organization_key: org.OrganizationKey,
     // Karbon's /Organizations payloads populate FullName (not
     // OrganizationName), so FullName must be in the chain before the key
@@ -133,7 +137,7 @@ function mapKarbonOrganizationToSupabase(org: any) {
     name: org.OrganizationName || org.Name || org.FullName || `Organization ${org.OrganizationKey}`,
     full_name: org.FullName || org.OrganizationName || org.Name || null,
     legal_name: accountingDetail.LegalName || org.LegalName || null,
-    trading_name: org.TradingName || null,
+    trading_name: accountingDetail.TradingName || org.TradingName || null,
     description: org.Description || null,
 
     ...(hasAccountingDetail ? { entity_type: entityType } : {}),
@@ -166,8 +170,11 @@ function mapKarbonOrganizationToSupabase(org: any) {
     linkedin_url: linkedInUrl,
     twitter_handle: twitterHandle,
     facebook_url: facebookUrl,
-    incorporation_state: org.IncorporationState || null,
-    incorporation_date: org.IncorporationDate ? org.IncorporationDate.split("T")[0] : null,
+    incorporation_state: accountingDetail.IncorporationState || org.IncorporationState || null,
+    incorporation_date:
+      accountingDetail.IncorporationDate || org.IncorporationDate
+        ? String(accountingDetail.IncorporationDate || org.IncorporationDate).split("T")[0]
+        : null,
     // Karbon's month is zero-indexed; the Hub stores the calendar month (1-12).
     ...(hasAccountingDetail
       ? {
@@ -219,7 +226,7 @@ function mapKarbonOrganizationToSupabase(org: any) {
     karbon_modified_at: org.LastModifiedDateTime || null,
     last_synced_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
-  }
+  }, org)
 }
 
 async function fetchExpandedOrganization(

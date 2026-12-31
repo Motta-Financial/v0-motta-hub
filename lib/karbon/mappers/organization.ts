@@ -26,6 +26,60 @@ export function toCalendarMonth(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 11 ? value + 1 : null
 }
 
+/**
+ * Columns whose only source is the single-organization GET (they come from
+ * `AccountingDetail`). The LIST endpoint never carries them.
+ */
+const ORG_DETAIL_ONLY_COLUMNS = [
+  "legal_name",
+  "trading_name",
+  "incorporation_state",
+  "incorporation_date",
+  "ein",
+  "business_number",
+  "tax_number",
+  "sales_tax_id",
+  "payroll_tax_id",
+  "unemployment_tax_id",
+  "state_tax_id",
+  "gst_number",
+] as const
+
+const ORG_ACCOUNTING_SOURCE_FIELDS = [
+  "RegistrationNumbers",
+  "LegalName",
+  "TradingName",
+  "IncorporationState",
+  "IncorporationDate",
+  "GSTNumber",
+]
+const ORG_CLIENT_TEAM_SOURCE_FIELDS = ["ClientOwner", "ClientManager", "ClientOwnerKey", "ClientManagerKey"]
+
+/**
+ * Remove columns the Karbon payload could not have supplied, so that a sync
+ * from the LIST endpoint (no AccountingDetail, no ClientOwner / ClientManager)
+ * does not overwrite with NULL what a detail fetch stored. An upsert only
+ * touches the columns it is given.
+ *
+ * Shared by this mapper and the bulk route's own copy
+ * (app/api/karbon/organizations/route.ts) so the two cannot drift.
+ */
+export function dropUnsentOrganizationColumns<T extends Record<string, unknown>>(row: T, org: any): T {
+  const out: Record<string, unknown> = { ...row }
+  const hasAccountingFacts =
+    (org?.AccountingDetail != null && typeof org.AccountingDetail === "object") ||
+    ORG_ACCOUNTING_SOURCE_FIELDS.some((field) => org?.[field] != null)
+  if (!hasAccountingFacts) {
+    for (const column of ORG_DETAIL_ONLY_COLUMNS) delete out[column]
+  }
+  const hasClientTeam = ORG_CLIENT_TEAM_SOURCE_FIELDS.some((field) => org != null && field in org)
+  if (!hasClientTeam) {
+    delete out.client_owner_key
+    delete out.client_manager_key
+  }
+  return out as T
+}
+
 export function mapKarbonOrganizationToSupabase(org: any) {
   const businessCards = Array.isArray(org.BusinessCards) ? org.BusinessCards : []
   const primaryCard = businessCards.find((bc: any) => bc.IsPrimaryCard) || businessCards[0] || {}
@@ -126,7 +180,7 @@ export function mapKarbonOrganizationToSupabase(org: any) {
     org.FullName ||
     (org.OrganizationKey ? `Organization ${org.OrganizationKey}` : "Unnamed Organization")
 
-  return {
+  return dropUnsentOrganizationColumns({
     karbon_organization_key: org.OrganizationKey,
     name: resolvedName,
     full_name: org.FullName || org.OrganizationName || org.Name || null,
@@ -236,5 +290,5 @@ export function mapKarbonOrganizationToSupabase(org: any) {
     karbon_modified_at: org.LastModifiedDateTime || null,
     last_synced_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
-  }
+  }, org)
 }
