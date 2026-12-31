@@ -1,4 +1,6 @@
 import { type NextRequest, NextResponse } from "next/server"
+import { groupRowsByShape } from "@/lib/karbon/mappers/group-by-shape"
+import { canonicalPrimaryStatus } from "@/lib/karbon/mappers/work-item"
 import { categorizeServiceLine } from "@/lib/service-lines"
 import { getKarbonCredentials, karbonFetchAll } from "@/lib/karbon-api"
 import { tryCreateAdminClient } from "@/lib/supabase/server"
@@ -25,7 +27,10 @@ function parseTaxYear(item: any): number | null {
 
 function mapKarbonToSupabase(item: any) {
   // Extract fee settings
-  const feeSettings = item.FeeSettings || {}
+  // See lib/karbon/mappers/work-item.ts: the list endpoint omits FeeSettings,
+  // so fee columns are written only when Karbon sent them.
+  const hasFeeSettings = item.FeeSettings != null && typeof item.FeeSettings === "object"
+  const feeSettings = hasFeeSettings ? item.FeeSettings : {}
 
   return {
     // Core identifiers
@@ -63,9 +68,9 @@ function mapKarbonToSupabase(item: any) {
 
     // Status fields
     workflow_status: item.WorkStatus || null,
-    status: item.PrimaryStatus || null,
+    status: canonicalPrimaryStatus(item.PrimaryStatus),
     status_code: item.SecondaryStatus || null,
-    primary_status: item.PrimaryStatus || null,
+    primary_status: canonicalPrimaryStatus(item.PrimaryStatus),
     secondary_status: item.SecondaryStatus || null,
     work_status_key: item.WorkStatusKey || null,
 
@@ -102,10 +107,13 @@ function mapKarbonToSupabase(item: any) {
     work_template_name: item.WorkTemplateTitle || item.WorkTemplateTile || null,
 
     // Fee settings
-    fee_type: feeSettings.FeeType || null,
-    estimated_fee: feeSettings.FeeValue || null,
-    fixed_fee_amount: feeSettings.FeeType === "Fixed" ? feeSettings.FeeValue : null,
-    hourly_rate: feeSettings.FeeType === "Hourly" ? feeSettings.FeeValue : null,
+    ...(hasFeeSettings
+      ? {
+          fee_type: feeSettings.FeeType || null,
+          estimated_fee: feeSettings.FeeValue ?? null,
+          fixed_fee_amount: feeSettings.FeeType === "FixedFee" ? (feeSettings.FeeValue ?? null) : null,
+        }
+      : {}),
 
     // Time/budget tracking
     estimated_minutes: item.EstimatedBudgetMinutes || null,
@@ -385,17 +393,21 @@ export async function GET(request: NextRequest) {
             created_at: new Date().toISOString(),
           }))
 
-          const { error: upsertError } = await supabase.from("work_items").upsert(mappedBatch, {
-            onConflict: "karbon_work_item_key",
-            ignoreDuplicates: false,
-          })
+          // One upsert per column set: a row that lacks a column must leave
+          // it untouched, not write NULL (see lib/karbon/mappers/group-by-shape.ts).
+          for (const sameShapeRows of groupRowsByShape(mappedBatch)) {
+            const { error: upsertError } = await supabase.from("work_items").upsert(sameShapeRows, {
+              onConflict: "karbon_work_item_key",
+              ignoreDuplicates: false,
+            })
 
-          if (upsertError) {
-            console.error("[v0] Batch upsert error:", upsertError)
-            errors += batch.length
-            errorDetails.push(upsertError.message)
-          } else {
-            synced += batch.length
+            if (upsertError) {
+              console.error("[v0] Batch upsert error:", upsertError)
+              errors += sameShapeRows.length
+              errorDetails.push(upsertError.message)
+            } else {
+              synced += sameShapeRows.length
+            }
           }
         }
 
