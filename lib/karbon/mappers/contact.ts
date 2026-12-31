@@ -187,8 +187,10 @@ export function mapKarbonContactToSupabase(contact: any) {
     tax_provider_name: accountingDetail.TaxProvider?.Name || null,
     legal_firm_key: accountingDetail.LegalFirm?.OrganizationKey || null,
     legal_firm_name: accountingDetail.LegalFirm?.Name || null,
-    client_owner_key: contact.ClientOwnerKey || null,
-    client_manager_key: contact.ClientManagerKey || null,
+    // Karbon returns these as `ClientOwner` / `ClientManager` (a user key).
+    // The `…Key` names never existed, so both columns were always NULL.
+    client_owner_key: contact.ClientOwner || contact.ClientOwnerKey || null,
+    client_manager_key: contact.ClientManager || contact.ClientManagerKey || null,
     client_partner_key: contact.ClientPartnerKey || null,
     user_defined_identifier: contact.UserDefinedIdentifier || null,
     registration_numbers: regNumbersRaw,

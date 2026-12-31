@@ -1,4 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server"
+import { isPersonalIdentifierType, toCalendarMonth } from "@/lib/karbon/mappers/organization"
 import { getKarbonCredentials, karbonFetchAll } from "@/lib/karbon-api"
 import { tryCreateAdminClient } from "@/lib/supabase/server"
 
@@ -68,7 +69,15 @@ function mapKarbonOrganizationToSupabase(org: any) {
   // ============================================
   // REGISTRATION NUMBERS - check both org level and any nested location
   // ============================================
-  const regNumbers = org.RegistrationNumbers || []
+  // Same rules as lib/karbon/mappers/organization.ts: accounting facts live
+  // under AccountingDetail (single GET only), and a person's government
+  // identifier on a business record is never brought into the Hub.
+  const hasAccountingDetail = org.AccountingDetail != null && typeof org.AccountingDetail === "object"
+  const accountingDetail: any = hasAccountingDetail ? org.AccountingDetail : {}
+  const rawRegNumbers = accountingDetail.RegistrationNumbers ?? org.RegistrationNumbers
+  const regNumbers = (Array.isArray(rawRegNumbers) ? rawRegNumbers : []).filter(
+    (reg: any) => !isPersonalIdentifierType(reg?.Type),
+  )
   const regNumbersArray = Array.isArray(regNumbers) ? regNumbers : []
 
   let ein: string | null = null
@@ -84,7 +93,7 @@ function mapKarbonOrganizationToSupabase(org: any) {
     const regNum = reg.RegistrationNumber || reg.Number
     const regType = (reg.Type || "").toLowerCase()
 
-    if (regType.includes("ein") || regType.includes("employer")) {
+    if (regType === "tax id" || regType.includes("ein") || regType.includes("employer")) {
       ein = regNum
     } else if (regType.includes("business number") || regType.includes("abn")) {
       businessNumber = regNum
@@ -109,7 +118,7 @@ function mapKarbonOrganizationToSupabase(org: any) {
   })
 
   // ContactType is Karbon's classification field (Client, Prospect, Supplier, etc.)
-  const entityType = org.ContactType || org.EntityType || null
+  const entityType = accountingDetail.EntityType || null
 
   // ============================================
   // FINAL MAPPING
@@ -123,11 +132,11 @@ function mapKarbonOrganizationToSupabase(org: any) {
     // organizations.name. Mirrors lib/karbon/mappers/organization.ts.
     name: org.OrganizationName || org.Name || org.FullName || `Organization ${org.OrganizationKey}`,
     full_name: org.FullName || org.OrganizationName || org.Name || null,
-    legal_name: org.LegalName || null,
+    legal_name: accountingDetail.LegalName || org.LegalName || null,
     trading_name: org.TradingName || null,
     description: org.Description || null,
 
-    entity_type: entityType,
+    ...(hasAccountingDetail ? { entity_type: entityType } : {}),
     contact_type: org.ContactType || null,
     restriction_level: org.RestrictionLevel || null,
     user_defined_identifier: org.UserDefinedIdentifier || null,
@@ -159,8 +168,14 @@ function mapKarbonOrganizationToSupabase(org: any) {
     facebook_url: facebookUrl,
     incorporation_state: org.IncorporationState || null,
     incorporation_date: org.IncorporationDate ? org.IncorporationDate.split("T")[0] : null,
-    fiscal_year_end_month: org.FinancialYearEndMonth || null,
-    fiscal_year_end_day: org.FinancialYearEndDay || null,
+    // Karbon's month is zero-indexed; the Hub stores the calendar month (1-12).
+    ...(hasAccountingDetail
+      ? {
+          fiscal_year_end_month: toCalendarMonth(accountingDetail.FinancialYearEndMonth),
+          fiscal_year_end_day:
+            typeof accountingDetail.FinancialYearEndDay === "number" ? accountingDetail.FinancialYearEndDay : null,
+        }
+      : {}),
     annual_revenue: org.AnnualRevenue || null,
     base_currency: org.BaseCurrency || "USD",
     valuation: org.OrganizationValuation || null,
@@ -184,8 +199,8 @@ function mapKarbonOrganizationToSupabase(org: any) {
     tax_provider_name: org.TaxProvider?.Name || null,
     legal_firm_key: org.LegalFirm?.OrganizationKey || null,
     legal_firm_name: org.LegalFirm?.Name || null,
-    client_owner_key: org.ClientOwnerKey || null,
-    client_manager_key: org.ClientManagerKey || null,
+    client_owner_key: org.ClientOwner || org.ClientOwnerKey || null,
+    client_manager_key: org.ClientManager || org.ClientManagerKey || null,
     client_partner_key: org.ClientPartnerKey || null,
     parent_organization_key: org.ParentOrganizationKey || null,
     source: org.Source || null,

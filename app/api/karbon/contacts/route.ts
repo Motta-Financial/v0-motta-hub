@@ -163,8 +163,9 @@ function mapKarbonContactToSupabase(contact: any) {
   const legal_firm_name = accountingDetail.LegalFirm?.Name || null
 
   // Client owner/manager/partner keys from Karbon
-  const client_owner_key = contact.ClientOwnerKey || null
-  const client_manager_key = contact.ClientManagerKey || null
+  // Karbon names these ClientOwner / ClientManager (a user key).
+  const client_owner_key = contact.ClientOwner || contact.ClientOwnerKey || null
+  const client_manager_key = contact.ClientManager || contact.ClientManagerKey || null
   const client_partner_key = contact.ClientPartnerKey || null
 
   // User-defined identifier from Karbon

@@ -16,8 +16,42 @@ function parseTaxYear(item: any): number | null {
   return null
 }
 
+/**
+ * Karbon spells PrimaryStatus two ways depending on the endpoint: the
+ * /WorkItems LIST returns "In Progress" / "Ready To Start", while a single
+ * GET /WorkItems/{key} (the path every webhook re-fetch takes) returns
+ * "InProgress" / "ReadyToStart". Storing whichever arrived left
+ * `work_items.primary_status` holding both spellings for the same stage, so
+ * every consumer that compares against "In Progress" silently skipped the
+ * rows last touched by a webhook.
+ *
+ * The mirror stores ONE spelling: the spaced form, which is what the list
+ * endpoint, Karbon's `$filter`, the `work_status` mirror and the Hub's own
+ * filters all use. Unknown values pass through trimmed.
+ */
+const PRIMARY_STATUS_DISPLAY: Record<string, string> = {
+  planned: "Planned",
+  readytostart: "Ready To Start",
+  inprogress: "In Progress",
+  waiting: "Waiting",
+  completed: "Completed",
+}
+
+export function canonicalPrimaryStatus(value: unknown): string | null {
+  if (typeof value !== "string") return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  return PRIMARY_STATUS_DISPLAY[trimmed.replace(/\s+/g, "").toLowerCase()] ?? trimmed
+}
+
 export function mapKarbonWorkItemToSupabase(item: any) {
-  const feeSettings = item.FeeSettings || {}
+  // FeeSettings is only present on a single GET /WorkItems/{key}; the LIST
+  // endpoint omits it. Fee columns are therefore written only when Karbon
+  // actually sent FeeSettings — otherwise every list sync would null out
+  // the fee a webhook re-fetch had just stored.
+  const hasFeeSettings = item.FeeSettings != null && typeof item.FeeSettings === "object"
+  const feeSettings = hasFeeSettings ? item.FeeSettings : {}
+  const primaryStatus = canonicalPrimaryStatus(item.PrimaryStatus)
 
   return {
     karbon_work_item_key: item.WorkItemKey,
@@ -42,9 +76,9 @@ export function mapKarbonWorkItemToSupabase(item: any) {
     description: item.Description || null,
     work_type: item.WorkType || null,
     workflow_status: item.WorkStatus || null,
-    status: item.PrimaryStatus || null,
+    status: primaryStatus,
     status_code: item.SecondaryStatus || null,
-    primary_status: item.PrimaryStatus || null,
+    primary_status: primaryStatus,
     secondary_status: item.SecondaryStatus || null,
     work_status_key: item.WorkStatusKey || null,
     user_defined_identifier: item.UserDefinedIdentifier || null,
@@ -73,10 +107,18 @@ export function mapKarbonWorkItemToSupabase(item: any) {
     work_template_name: item.WorkTemplateTitle || item.WorkTemplateTile || null,
     // Recurring work schedule that generated this item.
     work_schedule_key: item.WorkScheduleKey || null,
-    fee_type: feeSettings.FeeType || null,
-    estimated_fee: feeSettings.FeeValue || null,
-    fixed_fee_amount: feeSettings.FeeType === "Fixed" ? feeSettings.FeeValue : null,
-    hourly_rate: feeSettings.FeeType === "Hourly" ? feeSettings.FeeValue : null,
+    // Karbon's FeeType is `FixedFee | TimeAndMaterials | NonBillable`, and
+    // FeeValue is populated only for FixedFee. The previous comparison
+    // against "Fixed" / "Hourly" never matched, so fixed_fee_amount was
+    // always NULL. There is no hourly rate on a work item (rates are
+    // per-user, in EstimateSummaries), so hourly_rate is no longer written.
+    ...(hasFeeSettings
+      ? {
+          fee_type: feeSettings.FeeType || null,
+          estimated_fee: feeSettings.FeeValue ?? null,
+          fixed_fee_amount: feeSettings.FeeType === "FixedFee" ? (feeSettings.FeeValue ?? null) : null,
+        }
+      : {}),
     estimated_minutes: item.EstimatedBudgetMinutes || null,
     actual_minutes: item.ActualBudget || null,
     billable_minutes: item.BillableTime || null,

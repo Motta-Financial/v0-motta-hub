@@ -15,6 +15,17 @@ function addressHasContent(a: any): boolean {
   )
 }
 
+/** Registration types that identify a person, not a business. */
+export function isPersonalIdentifierType(type: unknown): boolean {
+  const t = typeof type === "string" ? type.toLowerCase() : ""
+  return t.includes("social security") || t.includes("ssn") || t.includes("social insurance")
+}
+
+/** Karbon month index (0–11) → calendar month (1–12); anything else → null. */
+export function toCalendarMonth(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 11 ? value + 1 : null
+}
+
 export function mapKarbonOrganizationToSupabase(org: any) {
   const businessCards = Array.isArray(org.BusinessCards) ? org.BusinessCards : []
   const primaryCard = businessCards.find((bc: any) => bc.IsPrimaryCard) || businessCards[0] || {}
@@ -55,7 +66,22 @@ export function mapKarbonOrganizationToSupabase(org: any) {
   const webSites = Array.isArray(primaryCard.WebSites) ? primaryCard.WebSites : []
   const primaryWebsite = webSites[0]?.Url || webSites[0]
 
-  const regNumbers = Array.isArray(org.RegistrationNumbers) ? org.RegistrationNumbers : []
+  // Karbon nests an organization's accounting facts under `AccountingDetail`
+  // (returned by GET /Organizations/{key}; absent from the list endpoint).
+  // This mapper used to read RegistrationNumbers, LegalName, the fiscal year
+  // end and friends from the TOP level, where Karbon never puts them, so
+  // `ein`, `fiscal_year_end_month` and `legal_name` were NULL on every row.
+  // Top-level reads are kept as fallbacks for older stored payloads.
+  const hasAccountingDetail = org.AccountingDetail != null && typeof org.AccountingDetail === "object"
+  const accountingDetail: any = hasAccountingDetail ? org.AccountingDetail : {}
+
+  const rawRegNumbers = accountingDetail.RegistrationNumbers ?? org.RegistrationNumbers
+  // An individual's government identifier can sit on a business record (a
+  // sole proprietor filed under an SSN). Those entries are dropped here and
+  // never reach the Hub — neither the typed columns nor the stored JSON.
+  const regNumbers = (Array.isArray(rawRegNumbers) ? rawRegNumbers : []).filter(
+    (reg: any) => !isPersonalIdentifierType(reg?.Type),
+  )
 
   let ein: string | null = null
   let businessNumber: string | null = null
@@ -69,7 +95,9 @@ export function mapKarbonOrganizationToSupabase(org: any) {
   for (const reg of regNumbers) {
     const regNum = reg.RegistrationNumber || reg.Number
     const regType = (reg.Type || "").toLowerCase()
-    if (regType.includes("ein") || regType.includes("employer")) ein = regNum
+    // Karbon's registration type for a US EIN is "Tax ID". Matching only on
+    // "ein" / "employer" meant no organization ever got an EIN.
+    if (regType === "tax id" || regType.includes("ein") || regType.includes("employer")) ein = regNum
     else if (regType.includes("business number") || regType.includes("abn")) businessNumber = regNum
     else if (
       regType.includes("tax") &&
@@ -102,10 +130,15 @@ export function mapKarbonOrganizationToSupabase(org: any) {
     karbon_organization_key: org.OrganizationKey,
     name: resolvedName,
     full_name: org.FullName || org.OrganizationName || org.Name || null,
-    legal_name: org.LegalName || null,
-    trading_name: org.TradingName || null,
+    legal_name: accountingDetail.LegalName || org.LegalName || null,
+    trading_name: accountingDetail.TradingName || org.TradingName || null,
     description: org.Description || null,
-    entity_type: org.ContactType || org.EntityType || null,
+    // The legal form ("S Corporation", "Partnership", …) lives in
+    // AccountingDetail.EntityType. This used to store ContactType here, so
+    // the column read "Client" / "Client | Prospect" instead. It is written
+    // only when Karbon sent AccountingDetail, so a list sync (which omits
+    // it) cannot blank a value a detail fetch stored.
+    ...(hasAccountingDetail ? { entity_type: accountingDetail.EntityType || null } : {}),
     contact_type: org.ContactType || null,
     restriction_level: org.RestrictionLevel || null,
     user_defined_identifier: org.UserDefinedIdentifier || null,
@@ -142,10 +175,21 @@ export function mapKarbonOrganizationToSupabase(org: any) {
     linkedin_url: primaryCard.LinkedInUrl || primaryCard.LinkedIn || null,
     twitter_handle: primaryCard.TwitterUrl || primaryCard.Twitter || null,
     facebook_url: primaryCard.FacebookUrl || primaryCard.Facebook || null,
-    incorporation_state: org.IncorporationState || null,
-    incorporation_date: org.IncorporationDate ? String(org.IncorporationDate).split("T")[0] : null,
-    fiscal_year_end_month: org.FinancialYearEndMonth || null,
-    fiscal_year_end_day: org.FinancialYearEndDay || null,
+    incorporation_state: accountingDetail.IncorporationState || org.IncorporationState || null,
+    incorporation_date:
+      accountingDetail.IncorporationDate || org.IncorporationDate
+        ? String(accountingDetail.IncorporationDate || org.IncorporationDate).split("T")[0]
+        : null,
+    // Karbon's FinancialYearEndMonth is ZERO-indexed (January = 0, December
+    // = 11). The Hub column holds the CALENDAR month (1–12), so add one.
+    // The old `|| null` also turned January (0) into NULL.
+    ...(hasAccountingDetail
+      ? {
+          fiscal_year_end_month: toCalendarMonth(accountingDetail.FinancialYearEndMonth),
+          fiscal_year_end_day:
+            typeof accountingDetail.FinancialYearEndDay === "number" ? accountingDetail.FinancialYearEndDay : null,
+        }
+      : {}),
     annual_revenue: org.AnnualRevenue || null,
     base_currency: org.BaseCurrency || "USD",
     valuation: org.OrganizationValuation || null,
@@ -169,8 +213,11 @@ export function mapKarbonOrganizationToSupabase(org: any) {
     tax_provider_name: org.TaxProvider?.Name || null,
     legal_firm_key: org.LegalFirm?.OrganizationKey || null,
     legal_firm_name: org.LegalFirm?.Name || null,
-    client_owner_key: org.ClientOwnerKey || null,
-    client_manager_key: org.ClientManagerKey || null,
+    // Karbon returns these as `ClientOwner` / `ClientManager` (a user key)
+    // on GET /Organizations/{key}. The `…Key` names never existed, so both
+    // columns were NULL on every row.
+    client_owner_key: org.ClientOwner || org.ClientOwnerKey || null,
+    client_manager_key: org.ClientManager || org.ClientManagerKey || null,
     client_partner_key: org.ClientPartnerKey || null,
     parent_organization_key: org.ParentOrganizationKey || null,
     source: org.Source || null,
