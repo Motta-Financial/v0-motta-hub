@@ -1,4 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server"
+import { groupRowsByShape } from "@/lib/karbon/mappers/group-by-shape"
 import {
   dropUnsentOrganizationColumns,
   isPersonalIdentifierType,
@@ -434,17 +435,21 @@ export async function GET(request: NextRequest) {
             created_at: new Date().toISOString(),
           }))
 
-          const { error: upsertError } = await supabase.from("organizations").upsert(mappedBatch, {
-            onConflict: "karbon_organization_key",
-            ignoreDuplicates: false,
-          })
+          // One upsert per column set: a row that lacks a column must leave
+          // it untouched, not write NULL (see lib/karbon/mappers/group-by-shape.ts).
+          for (const sameShapeRows of groupRowsByShape(mappedBatch)) {
+            const { error: upsertError } = await supabase.from("organizations").upsert(sameShapeRows, {
+              onConflict: "karbon_organization_key",
+              ignoreDuplicates: false,
+            })
 
-          if (upsertError) {
-            console.error("[v0] Batch upsert error:", upsertError)
-            errors += batch.length
-            errorDetails.push(upsertError.message)
-          } else {
-            synced += batch.length
+            if (upsertError) {
+              console.error("[v0] Batch upsert error:", upsertError)
+              errors += sameShapeRows.length
+              errorDetails.push(upsertError.message)
+            } else {
+              synced += sameShapeRows.length
+            }
           }
         }
 

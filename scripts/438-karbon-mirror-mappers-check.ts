@@ -28,6 +28,7 @@ import {
   toCalendarMonth,
 } from "../lib/karbon/mappers/organization"
 import { mapKarbonContactToSupabase } from "../lib/karbon/mappers/contact"
+import { groupRowsByShape } from "../lib/karbon/mappers/group-by-shape"
 
 let passes = 0
 let failures = 0
@@ -160,6 +161,30 @@ const orgDetailNoOwner: any = mapKarbonOrganizationToSupabase({
 check("org detail: an owner Karbon cleared is written as NULL", orgDetailNoOwner.client_owner_key, null)
 check("org detail: cleared owner key is present", "client_owner_key" in orgDetailNoOwner, true)
 check("org detail: empty AccountingDetail still clears a removed EIN", orgDetailNoOwner.ein, null)
+
+// A bulk import whose detail fetch failed for one organization holds both
+// shapes. They must go to the database as separate upserts: sent together,
+// the list-shaped row would write NULL to every detail-only column.
+const mixedBatch = [orgDetail, orgFromList, januaryYearEnd]
+const shapeGroups = groupRowsByShape(mixedBatch)
+check("shapes: list and detail rows are separated", shapeGroups.length >= 2, true)
+check(
+  "shapes: every group has one column set",
+  shapeGroups.every((group) => new Set(group.map((row) => Object.keys(row).sort().join(","))).size === 1),
+  true,
+)
+check(
+  "shapes: no row lost or duplicated",
+  shapeGroups.reduce((n, group) => n + group.length, 0),
+  mixedBatch.length,
+)
+check(
+  "shapes: the list row's group carries no ein column",
+  shapeGroups.find((group) => group.includes(orgFromList))!.every((row) => !("ein" in row)),
+  true,
+)
+check("shapes: uniform rows stay one group", groupRowsByShape([orgFromList, { ...orgFromList }]).length, 1)
+check("shapes: empty input", groupRowsByShape([]).length, 0)
 
 // ── 4. Contacts ───────────────────────────────────────────────────────
 const contact: any = mapKarbonContactToSupabase({
