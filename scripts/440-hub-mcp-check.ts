@@ -14,6 +14,9 @@
  *      what it asked for and what it returned;
  *   7. source scan: the tool file contains no write call.
  *
+ * It also covers the helper that returns a team member to the consent
+ * page after a Microsoft sign-in (lib/mcp/consent-return.ts).
+ *
  * All names and records below are fictional. Exits 1 when any check fails.
  *
  *   npx tsx scripts/440-hub-mcp-check.ts
@@ -36,7 +39,14 @@ import {
 import { authenticateMcpRequest, extractBearerToken, type McpAuthDeps, type McpIdentity } from "../lib/mcp/auth"
 import { ALL_COLUMN_LISTS, FORBIDDEN_COLUMNS, maskSensitiveText, scrub } from "../lib/mcp/columns"
 import {
+  consentReturnCookieValue,
+  consentReturnFromCookie,
+  consentReturnFromRedirectParam,
+  isValidAuthorizationId,
+} from "../lib/mcp/consent-return"
+import {
   canonicalPrimaryStatus,
+  clientWorkFilter,
   escapeLike,
   groupWorkItems,
   isIsoDate,
@@ -271,6 +281,38 @@ check(
     { value: "Completed", count: 1, overdue: 0 },
   ],
 )
+
+check(
+  "client work: Karbon key first, Hub link only where Karbon gave no key",
+  clientWorkFilter("contact_id", "11111111-1111-4111-8111-111111111111", "EXCON0000001"),
+  "karbon_client_key.eq.EXCON0000001,and(karbon_client_key.is.null,contact_id.eq.11111111-1111-4111-8111-111111111111)",
+)
+check("client work: no Karbon key falls back to the Hub link", clientWorkFilter("contact_id", "11111111-1111-4111-8111-111111111111", null), null)
+check("client work: odd key is not placed in a filter", clientWorkFilter("organization_id", "11111111-1111-4111-8111-111111111111", "A,B)"), null)
+check("client work: odd id is not placed in a filter", clientWorkFilter("organization_id", "1,2", "EXORG0000001"), null)
+
+// Returning to the consent page after a Microsoft sign-in.
+const HUB = "https://hub.example.test"
+check("auth id: valid", isValidAuthorizationId("abcDEF_123-xyz"), true)
+check("auth id: too short", isValidAuthorizationId("abc"), false)
+check("auth id: path characters", isValidAuthorizationId("abcdefgh/../x"), false)
+check("auth id: not a string", isValidAuthorizationId(["abcdefgh1234"]), false)
+check(
+  "return: same-site consent URL",
+  consentReturnFromRedirectParam(`${HUB}/oauth/consent?authorization_id=abcdefgh1234&x=1`, HUB),
+  "/oauth/consent?authorization_id=abcdefgh1234",
+)
+check("return: another site's consent URL", consentReturnFromRedirectParam("https://evil.example.test/oauth/consent?authorization_id=abcdefgh1234", HUB), null)
+check("return: same site, another page", consentReturnFromRedirectParam(`${HUB}/work-items`, HUB), null)
+check("return: look-alike path", consentReturnFromRedirectParam(`${HUB}/oauth/consent/../../admin?authorization_id=abcdefgh1234`, HUB), null)
+check("return: bad id", consentReturnFromRedirectParam(`${HUB}/oauth/consent?authorization_id=a%2F..%2Fb`, HUB), null)
+check("return: not a URL", consentReturnFromRedirectParam("/oauth/consent?authorization_id=abcdefgh1234", HUB), null)
+check("return: nothing", consentReturnFromRedirectParam(null, HUB), null)
+check("return: cookie holds the id only", consentReturnCookieValue("/oauth/consent?authorization_id=abcdefgh1234"), "abcdefgh1234")
+check("return: cookie to path", consentReturnFromCookie("abcdefgh1234"), "/oauth/consent?authorization_id=abcdefgh1234")
+check("return: cookie holding an address is ignored", consentReturnFromCookie("https://evil.example.test/"), null)
+check("return: cookie holding a path is ignored", consentReturnFromCookie("//evil.example.test"), null)
+check("return: missing cookie", consentReturnFromCookie(undefined), null)
 
 // ── 4. Columns ────────────────────────────────────────────────────────
 for (const [listName, columns] of Object.entries(ALL_COLUMN_LISTS)) {
@@ -516,6 +558,23 @@ async function toolChecks() {
   check("get_client: linked businesses", client.value.linked_businesses.length, 1)
   check("get_client: open work", [client.value.open_work.total, client.value.open_work.items[0].primary_status], [1, "Planned"])
   checkTrue("get_client: Karbon key looked up by key column", clientDb.callsOn("contacts").some((c) => c[0] === "eq" && c[1] === "karbon_contact_key"))
+  checkTrue(
+    "get_client: open work matched on Karbon's client key, then the Hub link",
+    clientDb
+      .callsOn("work_items")
+      .some(
+        (c) =>
+          c[0] === "or" &&
+          c[1] === "karbon_client_key.eq.EXCON0000001,and(karbon_client_key.is.null,contact_id.eq.11111111-1111-4111-8111-111111111111)",
+      ),
+  )
+  const hubOnly = new FakeDb((table) => (table === "contacts" ? [{ id: "33333333-3333-4333-8333-333333333333", karbon_contact_key: null, full_name: "Hub Only" }] : []))
+  await callTool(hubOnly, "get_client", { kind: "person", key: "33333333-3333-4333-8333-333333333333" })
+  checkTrue(
+    "get_client: a client with no Karbon key uses the Hub link",
+    hubOnly.callsOn("work_items").some((c) => c[0] === "eq" && c[1] === "contact_id" && c[2] === "33333333-3333-4333-8333-333333333333"),
+  )
+  check("get_client: no profile lookup without a Karbon key", hubOnly.recorded.some((r) => r.table === "client_profile_summaries"), false)
   const byId = new FakeDb(() => [])
   await callTool(byId, "get_client", { kind: "business", key: "11111111-1111-4111-8111-111111111111" })
   checkTrue("get_client: Hub id looked up by id column", byId.callsOn("organizations").some((c) => c[0] === "eq" && c[1] === "id"))

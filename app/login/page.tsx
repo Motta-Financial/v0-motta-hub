@@ -9,6 +9,13 @@ import type React from "react"
 import { Suspense, useState, useEffect } from "react"
 import { createClient } from "@/lib/supabase/client"
 import { clearUserCache } from "@/contexts/user-context"
+import {
+  CONSENT_RETURN_COOKIE,
+  CONSENT_RETURN_COOKIE_PATH,
+  CONSENT_RETURN_MAX_AGE_SECONDS,
+  consentReturnCookieValue,
+  consentReturnFromRedirectParam,
+} from "@/lib/mcp/consent-return"
 import { useRouter, useSearchParams } from "next/navigation"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -289,6 +296,18 @@ function LoginContent() {
     setError(null)
     setOAuthLoading(true)
     try {
+      // Claude connector sign-in: a signed-out team member arrives here with
+      // ?redirect=<the Hub's consent page>. The Microsoft round trip returns
+      // through /auth/callback?next=/, which would drop them on the home
+      // page and lose the connection attempt. Leave a short-lived note for
+      // the callback instead of changing redirectTo, which Supabase checks
+      // against its allow-list. See lib/mcp/consent-return.ts.
+      const consentPath = consentReturnFromRedirectParam(searchParams.get("redirect"), window.location.origin)
+      const consentCookie = consentPath ? consentReturnCookieValue(consentPath) : null
+      if (consentCookie) {
+        document.cookie = `${CONSENT_RETURN_COOKIE}=${consentCookie}; Path=${CONSENT_RETURN_COOKIE_PATH}; Max-Age=${CONSENT_RETURN_MAX_AGE_SECONDS}; SameSite=Lax; Secure`
+      }
+
       const supabase = createClient()
       const { error: oauthError } = await supabase.auth.signInWithOAuth({
         provider: "azure",

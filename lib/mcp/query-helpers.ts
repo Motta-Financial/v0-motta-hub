@@ -135,6 +135,25 @@ export function isUuid(value: string): boolean {
   return UUID.test(value)
 }
 
+const KARBON_KEY = /^[A-Za-z0-9-]{4,64}$/
+
+/**
+ * The `.or()` argument selecting one client's work: rows whose Karbon
+ * client key is `karbonKey`, plus rows with no Karbon client key whose Hub
+ * link column points at `hubId`. Both values come from the database, not
+ * from the caller, and are still checked for shape before being placed in
+ * the filter. Returns null when either does not have the expected shape,
+ * and the caller falls back to the Hub link alone.
+ */
+export function clientWorkFilter(
+  linkColumn: "contact_id" | "organization_id",
+  hubId: string,
+  karbonKey: string | null,
+): string | null {
+  if (!karbonKey || !KARBON_KEY.test(karbonKey) || !isUuid(hubId)) return null
+  return `karbon_client_key.eq.${karbonKey},and(karbon_client_key.is.null,${linkColumn}.eq.${hubId})`
+}
+
 export interface GroupCount {
   value: string
   count: number

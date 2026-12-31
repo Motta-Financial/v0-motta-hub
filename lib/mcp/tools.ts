@@ -39,6 +39,7 @@ import {
   OPEN_PRIMARY_STATUSES,
   PRIMARY_STATUSES,
   canonicalPrimaryStatus,
+  clientWorkFilter,
   escapeLike,
   groupWorkItems,
   isIsoDate,
@@ -421,12 +422,20 @@ const getClient: ToolDefinition = {
           .eq("organization_id", hubId)
           .limit(50)
 
-    const workQuery = applyWorkFilters(
+    // Which work belongs to this client. Karbon's own client key on the work
+    // item is the authority; the Hub's link column (contact_id /
+    // organization_id) is filled in by the sync and is missing on some rows
+    // and out of date on others. So: work whose Karbon client key is this
+    // client's, plus work with no Karbon client key that the Hub linked
+    // here. A client with no Karbon key has only the Hub link to go on.
+    const linkColumn = isPerson ? "contact_id" : "organization_id"
+    const workBase = applyWorkFilters(
       ctx.db.from("work_items").select(selectList(WORK_ITEM_LIST_COLUMNS), { count: "exact" }),
       { include_completed: false, overdue_only: false },
       ctx,
     )
-      .eq(isPerson ? "contact_id" : "organization_id", hubId)
+    const ownedBy = clientWorkFilter(linkColumn, hubId, karbonKey)
+    const workQuery = (ownedBy ? workBase.or(ownedBy) : workBase.eq(linkColumn, hubId))
       .order("due_date", { ascending: true, nullsFirst: false })
       .limit(25)
 

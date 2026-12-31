@@ -1,7 +1,9 @@
 import { type EmailOtpType } from "@supabase/supabase-js"
 import { createAdminClient, createClient } from "@/lib/supabase/server"
+import { cookies } from "next/headers"
 import { NextResponse } from "next/server"
 import { safeNextPath } from "@/lib/auth/safe-next"
+import { CONSENT_RETURN_COOKIE, CONSENT_RETURN_COOKIE_PATH, consentReturnFromCookie } from "@/lib/mcp/consent-return"
 
 /**
  * Legacy + compatibility auth callback.
@@ -165,7 +167,23 @@ export async function GET(request: Request) {
       await linkTeamMemberToAuthUser(supabase)
     }
 
-    const target = new URL(defaultNext, origin)
+    // Claude connector sign-in: a team member who signed in with Microsoft
+    // on their way to the Hub's consent page left a note saying so (see
+    // lib/mcp/consent-return.ts). Honor it only for the plain staff landing
+    // (`next=/`), and only as the consent path rebuilt from a validated id:
+    // the note's value is never used as an address. The note is cleared
+    // either way so it cannot affect a later sign-in.
+    const cookieStore = await cookies()
+    const consentReturn =
+      !isPortal && defaultNext === "/" ? consentReturnFromCookie(cookieStore.get(CONSENT_RETURN_COOKIE)?.value) : null
+
+    // Cleared through the same cookie store the session cookies above were
+    // written to, so both travel on the redirect response the same way.
+    if (cookieStore.has(CONSENT_RETURN_COOKIE)) {
+      cookieStore.set(CONSENT_RETURN_COOKIE, "", { path: CONSENT_RETURN_COOKIE_PATH, maxAge: 0 })
+    }
+
+    const target = new URL(consentReturn ?? defaultNext, origin)
     if (type === "invite") target.searchParams.set("invited", "true")
     return NextResponse.redirect(target.toString())
   }

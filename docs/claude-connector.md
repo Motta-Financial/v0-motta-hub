@@ -26,7 +26,7 @@ Any active team member who connects sees every client and every work item, the s
 Supabase Auth acts as the OAuth server, so people sign in with their existing Hub login and no new password store is involved.
 
 1. Claude calls `/api/mcp` with no token and gets a 401 that points to `/.well-known/oauth-protected-resource/api/mcp`, which names this project's Supabase Auth server.
-2. Claude sends the person's browser to Supabase, which sends it to the Hub's `/oauth/consent` page. A signed-out person is sent to `/login` first and brought back.
+2. Claude sends the person's browser to Supabase, which sends it to the Hub's `/oauth/consent` page. A signed-out person is sent to `/login` first and brought back, whether they sign in with a password or with Microsoft (`lib/mcp/consent-return.ts` explains how the Microsoft round trip finds its way back).
 3. The page checks the person is an active team member and the application is one the firm approved, then shows what is being asked. Allow or Cancel is posted to `/api/oauth/decision`.
 4. Supabase issues the token to Claude. The Hub never sees or stores it.
 5. On every call, `/api/mcp` checks the token's signature and expiry, that it was issued to an approved application, and that the person is still an active team member.
@@ -85,5 +85,6 @@ Add an entry to `TOOLS` in `lib/mcp/tools.ts` with a JSON Schema for the client 
 | `lib/mcp/columns.ts` | The columns the connector may read |
 | `lib/mcp/config.ts` | Environment settings and the discovery document |
 | `lib/mcp/consent.ts`, `app/oauth/consent/page.tsx`, `app/api/oauth/decision/route.ts` | The Allow or Cancel step |
+| `lib/mcp/consent-return.ts`, `app/login/page.tsx`, `app/auth/callback/route.ts` | Returning to the consent page after a Microsoft sign-in |
 | `app/.well-known/oauth-protected-resource/` | The discovery document |
 | `middleware.ts` | Lets `/api/mcp` reach its own sign-in check; sends signed-out visitors to `/oauth/consent` through `/login` |

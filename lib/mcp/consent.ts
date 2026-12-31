@@ -25,12 +25,9 @@
 
 import { createAdminClient, createClient } from "@/lib/supabase/server"
 import { getAllowedClientIds, isAllowedClientId, isAllowedRedirectUri } from "@/lib/mcp/config"
+import { isValidAuthorizationId } from "@/lib/mcp/consent-return"
 
-const AUTHORIZATION_ID = /^[A-Za-z0-9_-]{8,200}$/
-
-export function isValidAuthorizationId(value: unknown): value is string {
-  return typeof value === "string" && AUTHORIZATION_ID.test(value)
-}
+export { isValidAuthorizationId }
 
 export interface ConsentStaff {
   teamMemberId: string
