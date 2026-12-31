@@ -306,10 +306,20 @@ export async function middleware(request: NextRequest) {
       .toLowerCase()
       .startsWith("bearer ")
 
+  // The Hub's Claude connector endpoint (app/api/mcp/route.ts). A connector
+  // call carries `Authorization: Bearer`, never a Hub session cookie, so
+  // `user` is null here and the API gate below would answer 401 first. The
+  // route must produce that 401 itself: its `WWW-Authenticate` header is
+  // how a connector client learns where to sign in. Exact path only. The
+  // handler verifies the token, the approved OAuth client and an active
+  // team_members row before it reads anything (lib/mcp/auth.ts).
+  const isMcpEndpoint = pathname === "/api/mcp"
+
   // Allow auth callback, public API, webhooks, cron, OAuth callbacks,
   // internal calls, and the client portal (which does its own auth) without
   // the Hub-session auth checks that follow.
   if (
+    isMcpEndpoint ||
     isAuthCallback ||
     isPublicApi ||
     isWebhook ||
@@ -351,6 +361,21 @@ export async function middleware(request: NextRequest) {
   const isApiRoute = pathname.startsWith("/api")
   if (isApiRoute && (!user || !hasStaffRow)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+  }
+
+  // Claude connector sign-in (app/oauth/consent/page.tsx). Supabase Auth
+  // sends the browser to /oauth/consent?authorization_id=... A signed-out
+  // team member must sign in and then land back on that exact URL, or the
+  // connection attempt is lost; the generic rule below would drop them on
+  // /welcome instead. /login only honors a `redirect` that is an https
+  // *.motta.cpa URL (see app/login/page.tsx), and this one is our own
+  // address, so this adds no open redirect.
+  if (!user && pathname === "/oauth/consent") {
+    const url = request.nextUrl.clone()
+    url.pathname = "/login"
+    url.search = ""
+    url.searchParams.set("redirect", request.nextUrl.href)
+    return NextResponse.redirect(url)
   }
 
   // Redirect unauthenticated users to the public landing page (except
